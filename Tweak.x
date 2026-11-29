@@ -6,6 +6,7 @@
 // (по четырём углам), всё что заметно отличается от фона считается «главной
 // деталью» (глиф). Дальше фон заменяется на тёмный матовый, а глиф красится.
 
+// Tint18 v0.3 - стили иконок как в iOS 18 для iOS 15.8.8 (rootless)
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <CoreGraphics/CoreGraphics.h>
@@ -14,23 +15,23 @@
 @property (nonatomic, retain) UIImageView *t18Overlay;
 @property (nonatomic, assign) BOOL t18Pending;
 @property (nonatomic, assign) NSInteger t18Attempts;
+- (UIImage *)displayedImage;
+- (UIImage *)contentsImage;
 @end
 
 @interface SBIconView : UIView
-@property (nonatomic, assign) BOOL t18Registered;
 @property (nonatomic, assign) BOOL t18HidLabel;
 @end
 
 static NSString *const kDomain = @"com.example.tint18";
 static NSString *const kNotify = @"com.example.tint18/reload";
 
-// ---------- настройки ----------
 static BOOL gEnabled = YES;
 static BOOL gHideLabels = NO;
-static NSString *gStyle = @"light";       // light | dark | tinted
+static NSString *gStyle = @"dark";
 static float gTint[3] = {0.31f, 0.64f, 1.0f};
 
-static NSHashTable *gImageViews = nil;    // слабые ссылки
+static NSHashTable *gImageViews = nil;
 static NSHashTable *gIconViews = nil;
 
 static id CopyPref(NSString *key) {
@@ -60,19 +61,25 @@ static void LoadPrefs(void) {
     gHideLabels = [hl respondsToSelector:@selector(boolValue)] ? [hl boolValue] : NO;
 
     id st = CopyPref(@"style");
-    gStyle = ([st isKindOfClass:[NSString class]] && [st length]) ? st : @"light";
+    gStyle = ([st isKindOfClass:[NSString class]] && [st length]) ? st : @"dark";
 
     id hex = CopyPref(@"tint");
     float c[3];
     if ([hex isKindOfClass:[NSString class]] && ParseHex(hex, c)) {
-        gTint[0] = c[0]; gTint[1] = c[1]; gTint[2] = c[2];
+        gTint[0] = c[0];
+        gTint[1] = c[1];
+        gTint[2] = c[2];
     } else {
-        gTint[0] = 0.31f; gTint[1] = 0.64f; gTint[2] = 1.0f;
+        gTint[0] = 0.31f;
+        gTint[1] = 0.64f;
+        gTint[2] = 1.0f;
     }
 }
 
-// ---------- обработка картинки ----------
-static inline float Clamp01(float x) { return x < 0 ? 0 : (x > 1 ? 1 : x); }
+static inline float Clamp01(float x) {
+    return x < 0 ? 0 : (x > 1 ? 1 : x);
+}
+
 static inline float Smooth(float e0, float e1, float x) {
     float t = Clamp01((x - e0) / (e1 - e0));
     return t * t * (3 - 2 * t);
@@ -82,7 +89,6 @@ static void FreePixels(void *info, const void *data, size_t size) {
     free((void *)data);
 }
 
-// средний цвет маленького участка (только непрозрачные пиксели)
 static BOOL PatchColor(const uint8_t *px, int w, int h, int cx, int cy, float out[3]) {
     float sum[3] = {0, 0, 0};
     int n = 0;
@@ -93,16 +99,19 @@ static BOOL PatchColor(const uint8_t *px, int w, int h, int cx, int cy, float ou
             const uint8_t *p = px + ((size_t)y * w + x) * 4;
             if (p[3] < 200) continue;
             float a = p[3] / 255.0f;
-            for (int k = 0; k < 3; k++) sum[k] += (p[k] / 255.0f) / a;
+            for (int k = 0; k < 3; k++) {
+                sum[k] += (p[k] / 255.0f) / a;
+            }
             n++;
         }
     }
     if (!n) return NO;
-    for (int k = 0; k < 3; k++) out[k] = Clamp01(sum[k] / n);
+    for (int k = 0; k < 3; k++) {
+        out[k] = Clamp01(sum[k] / n);
+    }
     return YES;
 }
 
-// возвращает nil, если иконка ещё не прорисована
 static UIImage *Stylize(UIImage *src) {
     CGImageRef cg = src.CGImage;
     if (!cg) return nil;
@@ -116,23 +125,33 @@ static UIImage *Stylize(UIImage *src) {
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
     CGContextRef ctx = CGBitmapContextCreate(px, w, h, 8, bpr, cs,
                                              kCGImageAlphaPremultipliedLast | kCGBitmapByteOrderDefault);
-    if (!ctx) { CGColorSpaceRelease(cs); free(px); return nil; }
+    if (!ctx) {
+        CGColorSpaceRelease(cs);
+        free(px);
+        return nil;
+    }
     CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), cg);
     CGContextRelease(ctx);
 
-    // иконка пустая (ещё не загрузилась)?
     size_t opaque = 0, total = (size_t)w * h;
-    for (size_t i = 0; i < total; i++) if (px[i * 4 + 3] > 200) opaque++;
-    if (opaque < total * 0.5) { CGColorSpaceRelease(cs); free(px); return nil; }
+    for (size_t i = 0; i < total; i++) {
+        if (px[i * 4 + 3] > 200) opaque++;
+    }
+    if (opaque < total * 0.4) {
+        CGColorSpaceRelease(cs);
+        free(px);
+        return nil;
+    }
 
-    // цвет фона по четырём углам (внутри скруглённого квадрата)
-    int ix = (int)(w * 0.12f), iy = (int)(h * 0.12f);
+    int ix = (int)(w * 0.14f), iy = (int)(h * 0.14f);
     float TL[3], TR[3], BL[3], BR[3];
     if (!PatchColor(px, w, h, ix, iy, TL) ||
         !PatchColor(px, w, h, w - 1 - ix, iy, TR) ||
         !PatchColor(px, w, h, ix, h - 1 - iy, BL) ||
         !PatchColor(px, w, h, w - 1 - ix, h - 1 - iy, BR)) {
-        CGColorSpaceRelease(cs); free(px); return nil;
+        CGColorSpaceRelease(cs);
+        free(px);
+        return nil;
     }
 
     const float matte[3] = {0.11f, 0.11f, 0.12f};
@@ -160,18 +179,18 @@ static UIImage *Stylize(UIImage *src) {
 
             float dr = c[0] - bg[0], dg = c[1] - bg[1], db = c[2] - bg[2];
             float dist = sqrtf(dr * dr + dg * dg + db * db) * 0.57735f;
-            float g = Smooth(0.14f, 0.42f, dist);   // 0 = фон, 1 = глиф
+            float g = Smooth(0.14f, 0.42f, dist);
 
             float lumBg = 0.299f * bg[0] + 0.587f * bg[1] + 0.114f * bg[2];
             float o[3];
             for (int k = 0; k < 3; k++) {
                 if (tinted) {
                     o[k] = matte[k] * (1 - g) + tint[k] * g;
-                } else if (lumBg > 0.62f) {            // светлый фон -> тёмный матовый
+                } else if (lumBg > 0.62f) {
                     o[k] = matte[k] * (1 - g) + c[k] * g;
-                } else if (lumBg > 0.20f) {            // цветной фон -> приглушить
+                } else if (lumBg > 0.20f) {
                     o[k] = (c[k] * 0.30f) * (1 - g) + c[k] * g;
-                } else {                               // уже тёмная иконка
+                } else {
                     o[k] = c[k];
                 }
             }
@@ -195,11 +214,10 @@ static UIImage *Stylize(UIImage *src) {
     return result;
 }
 
-// ---------- применение к иконке ----------
 static BOOL ShouldHandle(UIView *v) {
     NSString *n = NSStringFromClass([v class]);
     for (NSString *bad in @[@"Folder", @"Clock", @"Calendar", @"Widget"]) {
-        if ([n containsString:bad]) return NO;   // живые иконки не трогаем
+        if ([n containsString:bad]) return NO;
     }
     return YES;
 }
@@ -223,6 +241,24 @@ static void Schedule(SBIconImageView *view, double delay) {
     });
 }
 
+static UIImage *GrabIconImage(SBIconImageView *view) {
+    if ([view respondsToSelector:@selector(displayedImage)]) {
+        UIImage *img = [view displayedImage];
+        if (img) return img;
+    }
+    if ([view respondsToSelector:@selector(contentsImage)]) {
+        UIImage *img = [view contentsImage];
+        if (img) return img;
+    }
+    if (view.layer.contents) {
+        CGImageRef cg = (__bridge CGImageRef)view.layer.contents;
+        if (CFGetTypeID(cg) == CGImageGetTypeID()) {
+            return [UIImage imageWithCGImage:cg scale:[UIScreen mainScreen].scale orientation:UIImageOrientationUp];
+        }
+    }
+    return nil;
+}
+
 static void Refresh(SBIconImageView *view) {
     if (!view) return;
     UIImageView *ov = view.t18Overlay;
@@ -234,22 +270,19 @@ static void Refresh(SBIconImageView *view) {
 
     CGSize sz = view.bounds.size;
     if (sz.width < 20 || sz.height < 20) {
-        if (view.t18Attempts++ < 20) Schedule(view, 0.3);
+        if (view.t18Attempts++ < 25) Schedule(view, 0.25);
         return;
     }
 
-    if (ov) ov.hidden = YES;   // рисуем оригинал без нашего слоя
-
-    UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat preferredFormat];
-    fmt.opaque = NO;
-    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:sz format:fmt];
-    UIImage *orig = [renderer imageWithActions:^(UIGraphicsImageRendererContext *rc) {
-        [view.layer renderInContext:rc.CGContext];
-    }];
+    UIImage *orig = GrabIconImage(view);
+    if (!orig) {
+        if (view.t18Attempts++ < 25) Schedule(view, 0.25);
+        return;
+    }
 
     UIImage *styled = Stylize(orig);
     if (!styled) {
-        if (view.t18Attempts++ < 20) Schedule(view, 0.3);
+        if (view.t18Attempts++ < 25) Schedule(view, 0.25);
         return;
     }
     view.t18Attempts = 0;
@@ -269,7 +302,6 @@ static void Refresh(SBIconImageView *view) {
     [view bringSubviewToFront:ov];
 }
 
-// ---------- названия приложений ----------
 static UIView *LabelOf(UIView *iconView) {
     for (NSString *key in @[@"_labelView", @"_label"]) {
         @try {
@@ -281,70 +313,4 @@ static UIView *LabelOf(UIView *iconView) {
 }
 
 static void ApplyLabels(SBIconView *iconView) {
-    UIView *label = LabelOf(iconView);
-    if (!label) return;
-    if (gEnabled && gHideLabels) {
-        label.hidden = YES;
-        iconView.t18HidLabel = YES;
-    } else if (iconView.t18HidLabel) {
-        label.hidden = NO;
-        iconView.t18HidLabel = NO;
-    }
-}
 
-// ---------- мгновенное применение настроек ----------
-static void OnReload(CFNotificationCenterRef center, void *observer, CFStringRef name,
-                     const void *object, CFDictionaryRef userInfo) {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        LoadPrefs();
-        for (SBIconImageView *v in [gImageViews allObjects]) {
-            v.t18Attempts = 0;
-            Refresh(v);
-        }
-        for (SBIconView *iv in [gIconViews allObjects]) {
-            ApplyLabels(iv);
-            [iv setNeedsLayout];
-        }
-    });
-}
-
-%hook SBIconImageView
-%property (nonatomic, retain) UIImageView *t18Overlay;
-%property (nonatomic, assign) BOOL t18Pending;
-%property (nonatomic, assign) NSInteger t18Attempts;
-
-- (void)layoutSubviews {
-    %orig;
-    [gImageViews addObject:self];
-
-    UIImageView *ov = self.t18Overlay;
-    if (ov) {
-        ov.frame = self.bounds;
-        ov.layer.cornerRadius = self.bounds.size.width * 0.2237f;
-        [self bringSubviewToFront:ov];
-    }
-    if (WantsStyle(self) && !ov.image && self.t18Attempts < 20) {
-        Schedule(self, 0.15);
-    }
-}
-%end
-
-%hook SBIconView
-%property (nonatomic, assign) BOOL t18Registered;
-%property (nonatomic, assign) BOOL t18HidLabel;
-
-- (void)layoutSubviews {
-    %orig;
-    [gIconViews addObject:self];
-    ApplyLabels(self);
-}
-%end
-
-%ctor {
-    gImageViews = [NSHashTable weakObjectsHashTable];
-    gIconViews = [NSHashTable weakObjectsHashTable];
-    LoadPrefs();
-    CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),
-                                    NULL, OnReload, (__bridge CFStringRef)kNotify,
-                                    NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
-}
