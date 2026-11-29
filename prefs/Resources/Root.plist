@@ -1,0 +1,103 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>items</key>
+	<array>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>Tint18</string>
+			<key>footerText</key>
+			<string>Изменения применяются сразу, без респринга.</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>label</key>
+			<string>Включить</string>
+			<key>key</key>
+			<string>enabled</string>
+			<key>default</key>
+			<true/>
+			<key>defaults</key>
+			<string>com.example.tint18</string>
+			<key>PostNotification</key>
+			<string>com.example.tint18/reload</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSLinkListCell</string>
+			<key>label</key>
+			<string>Режим</string>
+			<key>detail</key>
+			<string>PSListItemsController</string>
+			<key>key</key>
+			<string>mode</string>
+			<key>default</key>
+			<string>tinted</string>
+			<key>defaults</key>
+			<string>com.example.tint18</string>
+			<key>validValues</key>
+			<array>
+				<string>tinted</string>
+				<string>dark</string>
+			</array>
+			<key>validTitles</key>
+			<array>
+				<string>Тонированные</string>
+				<string>Тёмные</string>
+			</array>
+			<key>PostNotification</key>
+			<string>com.example.tint18/reload</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>Цвет (для режима «Тонированные»)</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>label</key>
+			<string>Выбрать цвет…</string>
+			<key>action</key>
+			<string>pickColor</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSEditTextCell</string>
+			<key>label</key>
+			<string>HEX</string>
+			<key>key</key>
+			<string>tint</string>
+			<key>default</key>
+			<string>4FA3FF</string>
+			<key>defaults</key>
+			<string>com.example.tint18</string>
+			<key>noAutoCorrect</key>
+			<true/>
+			<key>autoCaps</key>
+			<false/>
+			<key>PostNotification</key>
+			<string>com.example.tint18/reload</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>label</key>
+			<string>Сбросить настройки</string>
+			<key>action</key>
+			<string>resetAll</string>
+		</dict>
+	</array>
+	<key>title</key>
+	<string>Tint18</string>
+</dict>
+</plist>

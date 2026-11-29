@@ -1,0 +1,9 @@
+Package: com.example.tint18
+Name: Tint18
+Version: 0.1.0
+Architecture: iphoneos-arm64
+Description: Tinted home screen icons with a settings pane (experimental)
+Maintainer: you
+Author: you
+Section: Tweaks
+Depends: mobilesubstrate, preferenceloader
