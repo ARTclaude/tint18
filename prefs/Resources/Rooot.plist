@@ -77,8 +77,6 @@
 		<dict>
 			<key>PostNotification</key>
 			<string>com.example.tint18/reload</string>
-			<key>autoCaps</key>
-			<false/>
 			<key>cell</key>
 			<string>PSEditTextCell</string>
 			<key>default</key>
@@ -89,8 +87,6 @@
 			<string>tint</string>
 			<key>label</key>
 			<string>HEX</string>
-			<key>noAutoCorrect</key>
-			<true/>
 		</dict>
 		<dict>
 			<key>cell</key>
