@@ -1,8 +1,8 @@
-// Tint18 v0.2 - стили иконок как в iOS 18: светлые / тёмные / тонированные
+// Tint18 v0.3 - стили иконок как в iOS 18: светлые / тёмные / тонированные
 // Цель: SpringBoard, iOS 15.x, rootless (Dopamine / ElleKit)
 // ВНИМАНИЕ: код не компилировался на устройстве и пока не проверен.
 //
-// Как это работает: иконка рендерится в картинку, определяется цвет фона
+// Как это работает: берётся картинка иконки, определяется цвет фона
 // (по четырём углам), всё что заметно отличается от фона считается «главной
 // деталью» (глиф). Дальше фон заменяется на тёмный матовый, а глиф красится.
 
@@ -27,7 +27,7 @@ static NSString *const kNotify = @"com.example.tint18/reload";
 
 static BOOL gEnabled = YES;
 static BOOL gHideLabels = NO;
-static NSString *gStyle = @"dark";
+static NSString *gStyle = @"dark";    // по умолчанию тёмные (совпадает с настройками)
 static float gTintR = 0.31f;
 static float gTintG = 0.64f;
 static float gTintB = 1.00f;
@@ -95,6 +95,7 @@ static BOOL PatchColor(const uint8_t *px, int w, int h, int cx, int cy, float *o
     *outR = Clamp01(sumR / n); *outG = Clamp01(sumG / n); *outB = Clamp01(sumB / n);
     return YES;
 }
+
 static UIImage *Stylize(UIImage *src) {
     CGImageRef cg = src.CGImage;
     if (!cg) return nil;
@@ -138,13 +139,20 @@ static UIImage *Stylize(UIImage *src) {
             float dist = sqrtf(dr * dr + dg * dg + db * db) * 0.57735f;
             float g = Smooth(0.14f, 0.42f, dist);
             float lumBg = 0.299f * bgR + 0.587f * bgG + 0.114f * bgB;
+            // акцент = яркая версия цвета фона (тёмный стиль, как в iOS 18)
+            float mx = fmaxf(bgR, fmaxf(bgG, bgB));
+            float accR = mx > 0.01f ? Clamp01(bgR / mx * 0.95f) : bgR;
+            float accG = mx > 0.01f ? Clamp01(bgG / mx * 0.95f) : bgG;
+            float accB = mx > 0.01f ? Clamp01(bgB / mx * 0.95f) : bgB;
             float oR, oG, oB;
             if (tinted) {
                 oR = matteR * (1 - g) + gTintR * g; oG = matteG * (1 - g) + gTintG * g; oB = matteB * (1 - g) + gTintB * g;
             } else if (lumBg > 0.62f) {
+                // светлый фон -> тёмный матовый, деталь сохраняет свои цвета
                 oR = matteR * (1 - g) + cR * g; oG = matteG * (1 - g) + cG * g; oB = matteB * (1 - g) + cB * g;
-            } else if (lumBg > 0.20f) {
-                oR = (cR * 0.30f) * (1 - g) + cR * g; oG = (cG * 0.30f) * (1 - g) + cG * g; oB = (cB * 0.30f) * (1 - g) + cB * g;
+            } else if (lumBg > 0.12f) {
+                // цветной фон -> тёмный матовый, деталь цветом бывшего фона
+                oR = matteR * (1 - g) + accR * g; oG = matteG * (1 - g) + accG * g; oB = matteB * (1 - g) + accB * g;
             } else {
                 oR = cR; oG = cG; oB = cB;
             }
@@ -178,6 +186,8 @@ static void Schedule(SBIconImageView *view, double delay) {
         SBIconImageView *v = weakView; if (!v) return; v.t18Pending = NO; Refresh(v);
     });
 }
+
+// способ 1: взять готовую картинку иконки
 static UIImage *GrabIconImage(SBIconImageView *view) {
     if ([view respondsToSelector:@selector(displayedImage)]) { UIImage *img = [view displayedImage]; if (img) return img; }
     if ([view respondsToSelector:@selector(contentsImage)]) { UIImage *img = [view contentsImage]; if (img) return img; }
@@ -187,6 +197,22 @@ static UIImage *GrabIconImage(SBIconImageView *view) {
     }
     return nil;
 }
+
+// способ 2 (запасной): отрисовать вид иконки без нашего слоя
+static UIImage *RenderIconImage(SBIconImageView *view) {
+    UIImageView *ov = view.t18Overlay;
+    BOOL wasHidden = ov.hidden;
+    if (ov) ov.hidden = YES;
+    UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat preferredFormat];
+    fmt.opaque = NO;
+    UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithSize:view.bounds.size format:fmt];
+    UIImage *img = [r imageWithActions:^(UIGraphicsImageRendererContext *rc) {
+        [view.layer renderInContext:rc.CGContext];
+    }];
+    if (ov) ov.hidden = wasHidden;
+    return img;
+}
+
 static void Refresh(SBIconImageView *view) {
     if (!view) return;
     UIImageView *ov = view.t18Overlay;
@@ -194,8 +220,8 @@ static void Refresh(SBIconImageView *view) {
     CGSize sz = view.bounds.size;
     if (sz.width < 20 || sz.height < 20) { if (view.t18Attempts++ < 25) Schedule(view, 0.25); return; }
     UIImage *orig = GrabIconImage(view);
-    if (!orig) { if (view.t18Attempts++ < 25) Schedule(view, 0.25); return; }
-    UIImage *styled = Stylize(orig);
+    if (!orig) orig = RenderIconImage(view);
+    UIImage *styled = orig ? Stylize(orig) : nil;
     if (!styled) { if (view.t18Attempts++ < 25) Schedule(view, 0.25); return; }
     view.t18Attempts = 0;
     if (!ov) {
@@ -206,6 +232,7 @@ static void Refresh(SBIconImageView *view) {
     ov.frame = view.bounds; ov.layer.cornerRadius = view.bounds.size.width * 0.2237f; ov.image = styled; ov.hidden = NO;
     [view bringSubviewToFront:ov];
 }
+
 static UIView *LabelOf(UIView *iconView) {
     for (NSString *key in @[@"_labelView", @"_label"]) {
         @try { id v = [iconView valueForKey:key]; if ([v isKindOfClass:[UIView class]]) return v; } @catch (NSException *e) {}
@@ -224,6 +251,7 @@ static void OnReload(CFNotificationCenterRef center, void *observer, CFStringRef
         for (SBIconView *iv in [gIconViews allObjects]) { ApplyLabels(iv); [iv setNeedsLayout]; }
     });
 }
+
 %hook SBIconImageView
 %property (nonatomic, retain) UIImageView *t18Overlay;
 %property (nonatomic, assign) BOOL t18Pending;
@@ -238,13 +266,13 @@ static void OnReload(CFNotificationCenterRef center, void *observer, CFStringRef
     %orig; self.t18Attempts = 0; if (self.t18Overlay) self.t18Overlay.image = nil; Schedule(self, 0.1);
 }
 %end
+
 %hook SBIconView
 %property (nonatomic, assign) BOOL t18HidLabel;
 - (void)layoutSubviews { %orig; [gIconViews addObject:self]; ApplyLabels(self); }
 %end
+
 %ctor {
     gImageViews = [NSHashTable weakObjectsHashTable]; gIconViews = [NSHashTable weakObjectsHashTable]; LoadPrefs();
     CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), NULL, OnReload, (__bridge CFStringRef)kNotify, NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
 }
-
-
