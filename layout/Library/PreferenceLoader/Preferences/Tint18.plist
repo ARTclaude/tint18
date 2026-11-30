@@ -1,19 +1,122 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://apple.com">
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
 	<key>entry</key>
 	<dict>
-		<key>bundle</key>
-		<string>Tint18Prefs</string>
 		<key>cell</key>
 		<string>PSLinkCell</string>
-		<key>detail</key>
-		<string>Tint18PrefsController</string>
-		<key>isController</key>
-		<true/>
 		<key>label</key>
 		<string>Tint18</string>
 	</dict>
-</dict>
-</plist>
+	<key>items</key>
+	<array>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>footerText</key>
+			<string>Изменения применяются сразу, без респринга.</string>
+			<key>label</key>
+			<string>Tint18</string>
+		</dict>
+		<dict>
+			<key>PostNotification</key>
+			<string>com.example.tint18/reload</string>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<true/>
+			<key>defaults</key>
+			<string>com.example.tint18</string>
+			<key>key</key>
+			<string>enabled</string>
+			<key>label</key>
+			<string>Включить</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>footerText</key>
+			<string>Тёмные: тёмный матовый фон, главная деталь сохраняет цвет. Тонированные: тёмный фон, деталь выбранного цвета.</string>
+			<key>label</key>
+			<string>Стиль иконок</string>
+		</dict>
+		<dict>
+			<key>PostNotification</key>
+			<string>com.example.tint18/reload</string>
+			<key>cell</key>
+			<string>PSLinkListCell</string>
+			<key>default</key>
+			<string>light</string>
+			<key>defaults</key>
+			<string>com.example.tint18</string>
+			<key>detail</key>
+			<string>PSListItemsController</string>
+			<key>key</key>
+			<string>style</string>
+			<key>label</key>
+			<string>Стиль</string>
+			<key>validTitles</key>
+			<array>
+				<string>Светлые (оригинал)</string>
+				<string>Тёмные</string>
+				<string>Тонированные</string>
+			</array>
+			<key>validValues</key>
+			<array>
+				<string>light</string>
+				<string>dark</string>
+				<string>tinted</string>
+			</array>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>Цвет (для тонированных)</string>
+		</dict>
+		<dict>
+			<key>PostNotification</key>
+			<string>com.example.tint18/reload</string>
+			<key>cell</key>
+			<string>PSLinkListCell</string>
+			<key>default</key>
+			<string>4FA3FF</string>
+			<key>defaults</key>
+			<string>com.example.tint18</string>
+			<key>detail</key>
+			<string>PSListItemsController</string>
+			<key>key</key>
+			<string>tint</string>
+			<key>label</key>
+			<string>Готовый цвет</string>
+			<key>validTitles</key>
+			<array>
+				<string>Голубой</string>
+				<string>Синий</string>
+				<string>Фиолетовый</string>
+				<string>Розовый</string>
+				<string>Красный</string>
+				<string>Оранжевый</string>
+				<string>Жёлтый</string>
+				<string>Зелёный</string>
+				<string>Мятный</string>
+				<string>Белый</string>
+			</array>
+			<key>validValues</key>
+			<array>
+				<string>4FA3FF</string>
+				<string>3D7BFF</string>
+				<string>A56BFF</string>
+				<string>FF6FAE</string>
+				<string>FF5A52</string>
+				<string>FF9A3D</string>
+				<string>FFD53D</string>
+				<string>5BD66F</string>
+				<string>4FE0C5</string>
+				<string>F2F2F7</string>
+			</array>
+		</dict>
+		<dict>
+			<key>PostNotification</key>
+			<string>com.example.tint18/reload</string>
