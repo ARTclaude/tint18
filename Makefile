@@ -11,3 +11,5 @@ Tint18_FRAMEWORKS = UIKit QuartzCore CoreGraphics
 Tint18_CFLAGS = -fobjc-arc
 
 include $(THEOS_MAKE_PATH)/tweak.mk
+SUBPROJECTS += tint18prefs
+include $(THEOS_MAKE_PATH)/aggregate.mk
