@@ -19,4 +19,3 @@ jobs:
         with:
           name: tint18-deb
           path: packages/*.deb
-// фиксретри
