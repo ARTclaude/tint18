@@ -19,3 +19,4 @@ jobs:
         with:
           name: tint18-deb
           path: packages/*.deb
+# retry-morning: fresh queue slot
