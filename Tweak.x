@@ -252,20 +252,48 @@ static void OnReload(CFNotificationCenterRef center, void *observer, CFStringRef
     });
 }
 
+// запоминаем «нормальный» размер иконки, пока подписи видимы
+static CGFloat gIconW = 0.0f, gIconH = 0.0f;
+
 %hook SBIconImageView
-%property (nonatomic, retain) UIImageView *t18Overlay;
-%property (nonatomic, assign) BOOL t18Pending;
-%property (nonatomic, assign) NSInteger t18Attempts;
+
 - (void)layoutSubviews {
-    %orig; [gImageViews addObject:self];
-    UIImageView *ov = self.t18Overlay;
-    if (ov) { ov.frame = self.bounds; ov.layer.cornerRadius = self.bounds.size.width * 0.2237f; [self bringSubviewToFront:ov]; }
-    if (WantsStyle(self) && !ov.image && self.t18Attempts < 25) Schedule(self, 0.15);
+    %orig;
+    if (self.bounds.size.width < 20) return;
+    if (!gImageViews) gImageViews = [NSHashTable weakObjectsHashTable];
+    [gImageViews addObject:self];
+
+    // фиксируем размер: при скрытых подписях не даём иконке разрастись
+    if (!gHideLabels) {
+        if (self.bounds.size.width > 10 && self.bounds.size.height > 10) {
+            gIconW = self.bounds.size.width;
+            gIconH = self.bounds.size.height;
+        }
+    } else if (gIconW > 0.0f && gIconH > 0.0f) {
+        if (fabsf(self.bounds.size.width - gIconW) > 0.5f ||
+            fabsf(self.bounds.size.height - gIconH) > 0.5f) {
+            CGRect f = self.frame;
+            f.size.width = gIconW;
+            f.size.height = gIconH;
+            self.frame = f;
+        }
+    }
+
+    if (!self.t18Overlay) {
+        UIImageView *ov = [[UIImageView alloc] initWithFrame:self.bounds];
+        ov.userInteractionEnabled = NO;
+        ov.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        ov.layer.cornerRadius = self.layer.cornerRadius;
+        ov.layer.masksToBounds = YES;
+        ov.contentMode = UIViewContentModeScaleToFill;
+        [self addSubview:ov];
+        self.t18Overlay = ov;
+        self.t18Stamp = 0;
+    }
+    UIImage *cur = [self displayedImage];
+    if (self.t18Stamp != gStamp || (NSInteger)cur != self.t18LastSrc) [self t18Reapply];
 }
-- (void)setIcon:(id)icon location:(id)location animated:(BOOL)animated {
-    %orig; self.t18Attempts = 0; if (self.t18Overlay) self.t18Overlay.image = nil; Schedule(self, 0.1);
-}
-%end
+
 
 %hook SBIconView
 %property (nonatomic, assign) BOOL t18HidLabel;
