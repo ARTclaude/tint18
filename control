@@ -1,9 +1,9 @@
 Package: com.example.tint18
 Name: Tint18
 Version: 0.2.0
-Architecture: iphoneos-arm64
+Architecture: iphoneos-arm
 Description: iOS 18 style home screen icons: light, dark and tinted (experimental)
-Maintainer: you
-Author: you
+Maintainer: ARTclaude
+Author: ARTclaude
 Section: Tweaks
 Depends: mobilesubstrate, preferenceloader
