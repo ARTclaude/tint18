@@ -1,26 +1,27 @@
-// Tint18 v0.5.1 — стили иконок в духе iOS 18: светлые / тёмные / тонированные
-// Панель на рабочем столе (T18UI) + страница в Настройках.
-// iOS 15.x, rootless (Dopamine / ElleKit)
-//
-// Изменения v0.5.1 (исправления линковки):
-//  - убрана прямая ссылка на приватный класс SBIconLabelView:
-//    хук подключается вручную через NSClassFromString + MSHookMessageEx;
-//  - CFNotificationCenter заменён на notify_post / notify_register_dispatch
-//    (тот же Darwin-механизм, без зависимости от символа CFNotificationCenterGetDarwinCenter);
-//  - fabsf -> fabs (CGFloat = double, предупреждение -Wabsolute-value);
-//  - явное приведение kCGImageAlphaPremultipliedLast к CGBitmapInfo;
-//  - депрекейшены keyWindow/windows заглушены локальным pragma (API живо на iOS 15).
+// Tint18 v0.6 — стили иконок в духе iOS 18: светлые / тёмные / тонированные
+// Панель на рабочем столе + страница в Настройках. iOS 15.x, rootless (ElleKit)
+// v0.6: защита от рекурсии layout при фиксации размера иконок,
+//       хук подписей ставится после запуска SpringBoard (не в %ctor)
 
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <notify.h>
 
-// Уведомление из страницы Настроек (plist: PostNotification) и из панели.
-// Не менять без правки Tint18.plist!
-static NSString *const kNotify = @"com.example.tint18/reload";
+@interface SBIconImageView : UIView
+@property (nonatomic, retain) UIImageView *t18Overlay;
+@property (nonatomic, assign) NSInteger t18Stamp;
+@property (nonatomic, assign) NSInteger t18LastSrc;
+- (UIImage *)displayedImage;
+- (void)t18Reapply;
+@end
+
+@interface SpringBoard : UIApplication
+- (void)applicationDidFinishLaunching:(id)app;
+@end
 
 static NSString *const kDomain = @"com.example.tint18";
+static NSString *const kNotify = @"com.example.tint18/reload";
 
 static BOOL gEnabled = YES;
 static BOOL gHideLabels = NO;
@@ -33,29 +34,13 @@ static NSMutableDictionary *gImgCache = nil;
 static NSInteger gCacheStamp = -1;
 
 static CGFloat gIconW = 0.0f, gIconH = 0.0f; // «нормальный» размер иконки
-static Class gLabelClass = nil;              // SBIconLabelView через NSClassFromString
+static BOOL gFixingFrame = NO;               // защита от рекурсии разметки
 
 static NSString *const kColorHexes[] = {
     @"4FA3FF", @"3D7BFF", @"A56BFF", @"FF6FAE", @"FF5A52",
     @"FF9A3D", @"FFD53D", @"5BD66F", @"4FE0C5", @"F2F2F7"
 };
 #define kColorCount ((int)(sizeof(kColorHexes) / sizeof(*kColorHexes)))
-
-// ---------- Интерфейсы (приватные классы SpringBoard) ----------
-
-@interface SBIconImageView : UIView
-@property (nonatomic, retain) UIImageView *t18Overlay;
-@property (nonatomic, assign) NSInteger t18Stamp;
-@property (nonatomic, assign) NSInteger t18LastSrc;
-- (UIImage *)displayedImage;
-- (void)t18Reapply;
-@end
-
-// SBIconLabelView НЕ объявляем как класс — получаем в рантайме (см. %ctor)
-
-@interface SpringBoard : UIApplication
-- (void)applicationDidFinishLaunching:(id)app;
-@end
 
 // ---------- Настройки ----------
 
@@ -107,7 +92,6 @@ static inline float Smooth(float e0, float e1, float x) {
     return t * t * (3.0f - 2.0f * t);
 }
 
-// Средний цвет маленького квадратного пятна (не учитываем прозрачные пиксели)
 static BOOL PatchColor(const uint8_t *px, int w, int h, int cx, int cy, float *outR, float *outG, float *outB) {
     float sumR = 0.0f, sumG = 0.0f, sumB = 0.0f;
     int n = 0;
@@ -143,12 +127,10 @@ static UIImage *Stylize(UIImage *src) {
     CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), cg);
     CGContextRelease(ctx);
 
-    // Слишком «дырявую» иконку не трогаем (нет сплошного фона)
     size_t total = (size_t)w * h, opaque = 0;
     for (size_t i = 0; i < total; i++) if (*(px + i * 4 + 3) > 200) opaque++;
     if (opaque < total * 0.4) { CGColorSpaceRelease(cs); free(px); return nil; }
 
-    // Фон определяем по четырём углам
     int ix = (int)(w * 0.12f), iy = (int)(h * 0.12f);
     float tlR, tlG, tlB, trR, trG, trB, blR, blG, blB, brR, brG, brB;
     if (!PatchColor(px, w, h, ix, iy, &tlR, &tlG, &tlB) ||
@@ -165,7 +147,6 @@ static UIImage *Stylize(UIImage *src) {
         float v = y / (float)(h - 1);
         for (int x = 0; x < w; x++) {
             float u = x / (float)(w - 1);
-            // Фон иконки интерполируем между углами (так градиенты тоже работают)
             float bgR = (tlR * (1 - u) + trR * u) * (1 - v) + (blR * (1 - u) + brR * u) * v;
             float bgG = (tlG * (1 - u) + trG * u) * (1 - v) + (blG * (1 - u) + brG * u) * v;
             float bgB = (tlB * (1 - u) + trB * u) * (1 - v) + (blB * (1 - u) + brB * u) * v;
@@ -176,11 +157,9 @@ static UIImage *Stylize(UIImage *src) {
             float sR = Clamp01((*(p + 0) / 255.0f) / a);
             float sG = Clamp01((*(p + 1) / 255.0f) / a);
             float sB = Clamp01((*(p + 2) / 255.0f) / a);
-            // Цвет пикселя с учётом прозрачности
             float cR = sR * a + bgR * (1 - a), cG = sG * a + bgG * (1 - a), cB = sB * a + bgB * (1 - a);
             float dr = cR - bgR, dg = cG - bgG, db = cB - bgB;
             float dist = sqrtf(dr * dr + dg * dg + db * db);
-            // Степень «глифа»: насколько пиксель отличается от фона
             float m = Smooth(0.10f, 0.20f, dist);
             if (m < 0.004f) continue;
 
@@ -238,7 +217,6 @@ static UIView *gPanel = nil;
 @implementation T18UI
 
 + (UIWindow *)mainWindow {
-    // keyWindow/windows депрекейтнуты в новых SDK, но на iOS 15 живут отлично.
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
     UIWindow *w = [UIApplication sharedApplication].keyWindow;
@@ -376,7 +354,7 @@ static UIView *gPanel = nil;
         UIButton *b = (UIButton *)[gPanel viewWithTag:200 + j];
         float r, g, bl;
         ParseHex(kColorHexes[j], &r, &g, &bl);
-        BOOL sel = fabs(r - gTintR) < 0.02 && fabs(g - gTintG) < 0.02 && fabs(bl - gTintB) < 0.02;
+        BOOL sel = fabs(r - gTintR) < 0.02f && fabs(g - gTintG) < 0.02f && fabs(bl - gTintB) < 0.02f;
         b.layer.borderColor = sel ? [UIColor whiteColor].CGColor : [UIColor clearColor].CGColor;
     }
     UIButton *lab = (UIButton *)[gPanel viewWithTag:900];
@@ -414,13 +392,13 @@ static UIView *gPanel = nil;
     if (!w) return;
     CGFloat want = gHideLabels ? 0.0f : 1.0f;
     NSMutableArray *stack = [NSMutableArray arrayWithObject:w];
+    Class labelClass = NSClassFromString(@"SBIconLabelView");
     while (stack.count) {
         UIView *v = stack.lastObject;
         [stack removeLastObject];
-        if (gLabelClass && [v isKindOfClass:gLabelClass]) v.alpha = want;
+        if (labelClass && [v isKindOfClass:labelClass]) v.alpha = want;
         for (UIView *s in v.subviews) [stack addObject:s];
     }
-    // заставить иконки пересчитать размер прямо сейчас
     if (gImageViews) {
         for (SBIconImageView *v in gImageViews) {
             [v setNeedsLayout];
@@ -438,12 +416,32 @@ static UIView *gPanel = nil;
 
 @end
 
+// ---------- Ручной хук подписей (без прямой линковки класса) ----------
+
+static Class gLabelClass = nil;
+static void (*t18_origLabelLayout)(id, SEL);
+
+static void t18_labelLayout(id self, SEL _cmd) {
+    t18_origLabelLayout(self, _cmd);
+    CGFloat want = gHideLabels ? 0.0f : 1.0f;
+    if ([(UIView *)self alpha] != want) [(UIView *)self setAlpha:want];
+}
+
+static void t18InstallLabelHook(void) {
+    if (gLabelClass) return; // уже установлено
+    gLabelClass = NSClassFromString(@"SBIconLabelView");
+    if (!gLabelClass) return;
+    IMP hook = (IMP)t18_labelLayout;
+    MSHookMessageEx(gLabelClass, @selector(layoutSubviews), hook, (IMP *)&t18_origLabelLayout);
+}
+
 // ---------- Хуки ----------
 
 %hook SBIconImageView
 
 - (void)layoutSubviews {
     %orig;
+    if (gFixingFrame) return; // защита от рекурсии разметки
     if (self.bounds.size.width < 20) return;
     if (!gImageViews) gImageViews = [NSHashTable weakObjectsHashTable];
     [gImageViews addObject:self];
@@ -455,12 +453,14 @@ static UIView *gPanel = nil;
             gIconH = self.bounds.size.height;
         }
     } else if (gIconW > 0.0f && gIconH > 0.0f) {
-        if (fabs(self.bounds.size.width - gIconW) > 0.5 ||
-            fabs(self.bounds.size.height - gIconH) > 0.5) {
+        if (fabs(self.bounds.size.width - gIconW) > 0.5f ||
+            fabs(self.bounds.size.height - gIconH) > 0.5f) {
             CGRect f = self.frame;
             f.size.width = gIconW;
             f.size.height = gIconH;
-            self.frame = f;
+            gFixingFrame = YES;
+            [UIView performWithoutAnimation:^{ self.frame = f; }];
+            gFixingFrame = NO;
         }
     }
 
@@ -498,40 +498,25 @@ static UIView *gPanel = nil;
 
 %end
 
-// ---------- Ручной хук SBIconLabelView (без линковки приватного класса) ----------
-
-extern void MSHookMessageEx(Class cls, SEL sel, IMP hook, IMP *old);
-
-static void (*t18_origLabelLayout)(id, SEL);
-
-static void t18_labelLayout(id self, SEL _cmd) {
-    t18_origLabelLayout(self, _cmd);
-    CGFloat want = gHideLabels ? 0.0f : 1.0f;
-    if ([(UIView *)self alpha] != want) [(UIView *)self setAlpha:want];
-}
-
 %hook SpringBoard
 
 - (void)applicationDidFinishLaunching:(id)app {
     %orig;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    // ставим хук подписей и панель, когда SpringBoard полностью готов
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        t18InstallLabelHook();
         [T18UI install];
     });
 }
 
 %end
 
-// ---------- Реакция на изменения (из панели и из Настроек) ----------
+// ---------- Реакция на изменения ----------
 
 static int gNotifyToken = 0;
 
 %ctor {
     LoadPrefs();
-    // Подключаем хук подписей только если класс реально существует
-    gLabelClass = NSClassFromString(@"SBIconLabelView");
-    if (gLabelClass) {
-        MSHookMessageEx(gLabelClass, @selector(layoutSubviews), (IMP)t18_labelLayout, (IMP *)&t18_origLabelLayout);
-    }
     notify_register_dispatch(kNotify.UTF8String, &gNotifyToken, dispatch_get_main_queue(), ^(int token) {
         LoadPrefs();
         gStamp++;
