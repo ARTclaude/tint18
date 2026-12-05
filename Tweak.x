@@ -4,6 +4,14 @@
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <CoreFoundation/CoreFoundation.h>
+
+// Darwin Center в старых SDK не объявлен — объявляем сами
+extern CFNotificationCenterRef CFNotificationCenterGetDarwinCenter(void);
+
+// Строгий SDK ругается на устаревшие UIKit API — глушим только нужные предупреждения
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
 
 @interface SBIconImageView : UIView
 @property (nonatomic, retain) UIImageView *t18Overlay;
@@ -120,7 +128,8 @@ static UIImage *Stylize(UIImage *src) {
     uint8_t *px = (uint8_t *)calloc((size_t)h * bpr, 1);
     if (!px) return nil;
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-    CGContextRef ctx = CGBitmapContextCreate(px, w, h, 8, bpr, cs, kCGImageAlphaPremultipliedLast);
+    CGBitmapInfo info = (CGBitmapInfo)kCGImageAlphaPremultipliedLast;
+    CGContextRef ctx = CGBitmapContextCreate(px, w, h, 8, bpr, cs, info);
     if (!ctx) { CGColorSpaceRelease(cs); free(px); return nil; }
     CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), cg);
     CGContextRelease(ctx);
@@ -178,7 +187,7 @@ static UIImage *Stylize(UIImage *src) {
         }
     }
 
-    CGContextRef outCtx = CGBitmapContextCreate(px, w, h, 8, bpr, cs, kCGImageAlphaPremultipliedLast);
+    CGContextRef outCtx = CGBitmapContextCreate(px, w, h, 8, bpr, cs, info);
     CGImageRef out = CGBitmapContextCreateImage(outCtx);
     CGContextRelease(outCtx);
     CGColorSpaceRelease(cs);
@@ -285,8 +294,8 @@ static UIView *gPanel = nil;
     }
 
     for (int j = 0; j < kColorCount; j++) {
-        UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
         int row = j / 5, col = j % 5;
+        UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
         b.frame = CGRectMake(18 + col * 52, 86 + row * 38, 30, 30);
         b.layer.cornerRadius = 15;
         b.backgroundColor = [self colorFromHex:kColorHexes[j]];
@@ -410,6 +419,8 @@ static UIView *gPanel = nil;
 
 @end
 
+#pragma clang diagnostic pop
+
 // ---------- Хуки ----------
 
 %hook SBIconImageView
@@ -427,8 +438,8 @@ static UIView *gPanel = nil;
             gIconH = self.bounds.size.height;
         }
     } else if (gIconW > 0.0f && gIconH > 0.0f) {
-        if (fabsf(self.bounds.size.width - gIconW) > 0.5f ||
-            fabsf(self.bounds.size.height - gIconH) > 0.5f) {
+        if (fabs(self.bounds.size.width - gIconW) > 0.5 ||
+            fabs(self.bounds.size.height - gIconH) > 0.5) {
             CGRect f = self.frame;
             f.size.width = gIconW;
             f.size.height = gIconH;
