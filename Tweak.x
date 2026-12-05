@@ -73,3 +73,436 @@ static void LoadPrefs(void) {
 
 static void SaveAll(void) {
     CFPreferencesSetAppValue(CFSTR("enabled"), (__bridge CFBooleanRef)@(gEnabled), (__bridge CFStringRef)kDomain);
+    CFPreferencesSetAppValue(CFSTR("hideLabels"), (__bridge CFBooleanRef)@(gHideLabels), (__bridge CFStringRef)kDomain);
+    CFPreferencesSetAppValue(CFSTR("style"), (__bridge CFStringRef)gStyle, (__bridge CFStringRef)kDomain);
+    NSString *hex = [NSString stringWithFormat:@"%02X%02X%02X",
+                     (int)(gTintR * 255.0f + 0.5f), (int)(gTintG * 255.0f + 0.5f), (int)(gTintB * 255.0f + 0.5f)];
+    CFPreferencesSetAppValue(CFSTR("tint"), (__bridge CFStringRef)hex, (__bridge CFStringRef)kDomain);
+    CFPreferencesAppSynchronize((__bridge CFStringRef)kDomain);
+    gStamp++;
+    CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinCenter(), (__bridge CFStringRef)kNotify, NULL, NULL, TRUE);
+}
+
+// ---------- Рендер иконок ----------
+
+static inline float Clamp01(float x) { return x < 0.0f ? 0.0f : (x > 1.0f ? 1.0f : x); }
+static inline float Smooth(float e0, float e1, float x) {
+    float t = Clamp01((x - e0) / (e1 - e0));
+    return t * t * (3.0f - 2.0f * t);
+}
+
+static BOOL PatchColor(const uint8_t *px, int w, int h, int cx, int cy, float *outR, float *outG, float *outB) {
+    float sumR = 0.0f, sumG = 0.0f, sumB = 0.0f;
+    int n = 0;
+    for (int dy = -3; dy <= 3; dy++) {
+        for (int dx = -3; dx <= 3; dx++) {
+            int x = cx + dx, y = cy + dy;
+            if (x < 0 || y < 0 || x >= w || y >= h) continue;
+            const uint8_t *p = px + ((size_t)y * w + x) * 4;
+            if (*(p + 3) < 200) continue;
+            sumR += *(p + 0); sumG += *(p + 1); sumB += *(p + 2);
+            n++;
+        }
+    }
+    if (!n) return NO;
+    *outR = sumR / (n * 255.0f);
+    *outG = sumG / (n * 255.0f);
+    *outB = sumB / (n * 255.0f);
+    return YES;
+}
+
+static UIImage *Stylize(UIImage *src) {
+    CGImageRef cg = src.CGImage;
+    if (!cg) return nil;
+    int w = (int)CGImageGetWidth(cg), h = (int)CGImageGetHeight(cg);
+    if (w < 16 || h < 16) return nil;
+    size_t bpr = (size_t)w * 4;
+    uint8_t *px = (uint8_t *)calloc((size_t)h * bpr, 1);
+    if (!px) return nil;
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(px, w, h, 8, bpr, cs, kCGImageAlphaPremultipliedLast);
+    if (!ctx) { CGColorSpaceRelease(cs); free(px); return nil; }
+    CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), cg);
+    CGContextRelease(ctx);
+
+    size_t total = (size_t)w * h, opaque = 0;
+    for (size_t i = 0; i < total; i++) if (*(px + i * 4 + 3) > 200) opaque++;
+    if (opaque < total * 0.4) { CGColorSpaceRelease(cs); free(px); return nil; }
+
+    int ix = (int)(w * 0.12f), iy = (int)(h * 0.12f);
+    float tlR, tlG, tlB, trR, trG, trB, blR, blG, blB, brR, brG, brB;
+    if (!PatchColor(px, w, h, ix, iy, &tlR, &tlG, &tlB) ||
+        !PatchColor(px, w, h, w - 1 - ix, iy, &trR, &trG, &trB) ||
+        !PatchColor(px, w, h, ix, h - 1 - iy, &blR, &blG, &blB) ||
+        !PatchColor(px, w, h, w - 1 - ix, h - 1 - iy, &brR, &brG, &brB)) {
+        CGColorSpaceRelease(cs); free(px); return nil;
+    }
+
+    const float matteR = 0.10f, matteG = 0.10f, matteB = 0.11f;
+    BOOL tinted = [gStyle isEqualToString:@"tinted"];
+
+    for (int y = 0; y < h; y++) {
+        float v = y / (float)(h - 1);
+        for (int x = 0; x < w; x++) {
+            float u = x / (float)(w - 1);
+            float bgR = (tlR * (1 - u) + trR * u) * (1 - v) + (blR * (1 - u) + brR * u) * v;
+            float bgG = (tlG * (1 - u) + trG * u) * (1 - v) + (blG * (1 - u) + brG * u) * v;
+            float bgB = (tlB * (1 - u) + trB * u) * (1 - v) + (blB * (1 - u) + brB * u) * v;
+
+            uint8_t *p = px + ((size_t)y * w + x) * 4;
+            float a = *(p + 3) / 255.0f;
+            if (a < 0.01f) continue;
+            float sR = Clamp01((*(p + 0) / 255.0f) / a);
+            float sG = Clamp01((*(p + 1) / 255.0f) / a);
+            float sB = Clamp01((*(p + 2) / 255.0f) / a);
+            float cR = sR * a + bgR * (1 - a), cG = sG * a + bgG * (1 - a), cB = sB * a + bgB * (1 - a);
+            float dr = cR - bgR, dg = cG - bgG, db = cB - bgB;
+            float dist = sqrtf(dr * dr + dg * dg + db * db);
+            float m = Smooth(0.10f, 0.20f, dist);
+            if (m < 0.004f) continue;
+
+            float oR, oG, oB;
+            if (tinted) {
+                float lum = 0.299f * sR + 0.587f * sG + 0.114f * sB;
+                float shade = Clamp01(0.60f + 0.55f * lum);
+                oR = Clamp01(gTintR * shade); oG = Clamp01(gTintG * shade); oB = Clamp01(gTintB * shade);
+            } else {
+                oR = sR; oG = sG; oB = sB;
+            }
+            float nR = matteR * (1 - m) + oR * m;
+            float nG = matteG * (1 - m) + oG * m;
+            float nB = matteB * (1 - m) + oB * m;
+            *(p + 0) = (uint8_t)(Clamp01(nR) * a * 255.0f);
+            *(p + 1) = (uint8_t)(Clamp01(nG) * a * 255.0f);
+            *(p + 2) = (uint8_t)(Clamp01(nB) * a * 255.0f);
+        }
+    }
+
+    CGContextRef outCtx = CGBitmapContextCreate(px, w, h, 8, bpr, cs, kCGImageAlphaPremultipliedLast);
+    CGImageRef out = CGBitmapContextCreateImage(outCtx);
+    CGContextRelease(outCtx);
+    CGColorSpaceRelease(cs);
+    UIImage *result = [UIImage imageWithCGImage:out scale:src.scale orientation:UIImageOrientationUp];
+    CGImageRelease(out);
+    free(px);
+    return result;
+}
+
+static UIImage *StylizeCached(UIImage *src) {
+    if (!gEnabled || [gStyle isEqualToString:@"light"]) return nil;
+    if (!src) return nil;
+    if (!gImgCache) gImgCache = [NSMutableDictionary dictionary];
+    if (gCacheStamp != gStamp) { [gImgCache removeAllObjects]; gCacheStamp = gStamp; }
+    NSString *key = [NSString stringWithFormat:@"%p_%@", (void *)src.CGImage, gStyle];
+    UIImage *cached = gImgCache[key];
+    if (cached) return cached;
+    UIImage *made = Stylize(src);
+    if (made && gImgCache.count < 300) gImgCache[key] = made;
+    return made;
+}
+
+// ---------- Панель управления ----------
+
+@interface T18UI : NSObject
++ (void)install;
++ (void)applyAll;
++ (void)refreshLabels;
+@end
+
+static UIButton *gHandle = nil;
+static UIView *gPanel = nil;
+
+@implementation T18UI
+
++ (UIWindow *)mainWindow {
+    UIWindow *w = [UIApplication sharedApplication].keyWindow;
+    if (!w) w = [UIApplication sharedApplication].windows.firstObject;
+    return w;
+}
+
++ (UIColor *)colorFromHex:(NSString *)hex {
+    float r, g, b;
+    if (!ParseHex(hex, &r, &g, &b)) return [UIColor whiteColor];
+    return [UIColor colorWithRed:r green:g blue:b alpha:1.0f];
+}
+
++ (void)install {
+    if (gHandle) return;
+    UIWindow *w = [self mainWindow];
+    if (!w) return;
+    CGFloat size = 34;
+    UIButton *h = [UIButton buttonWithType:UIButtonTypeCustom];
+    h.frame = CGRectMake(w.bounds.size.width - size - 8, w.bounds.size.height / 2 - size / 2, size, size);
+    h.backgroundColor = [UIColor colorWithWhite:0.10f alpha:0.85f];
+    h.layer.cornerRadius = size / 2;
+    h.layer.borderWidth = 1.0f;
+    h.layer.borderColor = [UIColor colorWithWhite:1.0f alpha:0.25f].CGColor;
+    [h setTitle:@"T" forState:UIControlStateNormal];
+    h.titleLabel.font = [UIFont boldSystemFontOfSize:15];
+    [h setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    [h addTarget:[self class] action:@selector(handleTap:) forControlEvents:UIControlEventTouchUpInside];
+    h.alpha = 0.0f;
+    [w addSubview:h];
+    gHandle = h;
+    [UIView animateWithDuration:0.4f animations:^{ h.alpha = 0.55f; }];
+}
+
++ (void)handleTap:(id)sender {
+    if (gPanel) [self dismissPanel];
+    else [self showPanel];
+}
+
++ (void)showPanel {
+    if (gPanel) return;
+    UIWindow *w = [self mainWindow];
+    if (!w) return;
+    CGFloat pw = 292, ph = 248;
+    UIView *p = [[UIView alloc] initWithFrame:CGRectMake((w.bounds.size.width - pw) / 2, w.bounds.size.height - ph - 70, pw, ph)];
+    p.backgroundColor = [UIColor colorWithWhite:0.08f alpha:0.97f];
+    p.layer.cornerRadius = 22;
+    p.layer.shadowOpacity = 0.5f;
+    p.layer.shadowRadius = 20;
+    p.layer.shadowColor = [UIColor blackColor].CGColor;
+    [w addSubview:p];
+
+    UILabel *t = [[UILabel alloc] initWithFrame:CGRectMake(16, 10, pw - 32, 22)];
+    t.text = @"Tint18";
+    t.textColor = [UIColor whiteColor];
+    t.font = [UIFont boldSystemFontOfSize:17];
+    [p addSubview:t];
+
+    NSArray *titles = @[@"Светлые", @"Тёмные", @"Тонированные"];
+    for (int i = 0; i < 3; i++) {
+        UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
+        b.frame = CGRectMake(12 + i * 92, 40, 88, 34);
+        b.layer.cornerRadius = 10;
+        b.titleLabel.font = [UIFont systemFontOfSize:13];
+        [b setTitle:titles[i] forState:UIControlStateNormal];
+        [b setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+        b.tag = 100 + i;
+        [b addTarget:[self class] action:@selector(tapStyle:) forControlEvents:UIControlEventTouchUpInside];
+        [p addSubview:b];
+    }
+
+    for (int j = 0; j < kColorCount; j++) {
+        UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
+        int row = j / 5, col = j % 5;
+        b.frame = CGRectMake(18 + col * 52, 86 + row * 38, 30, 30);
+        b.layer.cornerRadius = 15;
+        b.backgroundColor = [self colorFromHex:kColorHexes[j]];
+        b.layer.borderWidth = 2.0f;
+        b.layer.borderColor = [UIColor clearColor].CGColor;
+        b.tag = 200 + j;
+        [b addTarget:[self class] action:@selector(tapColor:) forControlEvents:UIControlEventTouchUpInside];
+        [p addSubview:b];
+    }
+
+    UIButton *lab = [UIButton buttonWithType:UIButtonTypeCustom];
+    lab.frame = CGRectMake(12, 164, pw - 24, 34);
+    lab.layer.cornerRadius = 10;
+    lab.titleLabel.font = [UIFont systemFontOfSize:14];
+    [lab setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    lab.tag = 900;
+    [lab addTarget:[self class] action:@selector(tapLabels:) forControlEvents:UIControlEventTouchUpInside];
+    [p addSubview:lab];
+
+    UIButton *done = [UIButton buttonWithType:UIButtonTypeCustom];
+    done.frame = CGRectMake(12, 204, pw - 24, 34);
+    done.layer.cornerRadius = 10;
+    done.backgroundColor = [UIColor colorWithWhite:0.22f alpha:1.0f];
+    done.titleLabel.font = [UIFont boldSystemFontOfSize:14];
+    [done setTitle:@"Готово" forState:UIControlStateNormal];
+    [done setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    [done addTarget:[self class] action:@selector(tapClose:) forControlEvents:UIControlEventTouchUpInside];
+    [p addSubview:done];
+
+    gPanel = p;
+    [self updatePanelSelection];
+    p.transform = CGAffineTransformMakeTranslation(0, 40);
+    p.alpha = 0.0f;
+    [UIView animateWithDuration:0.25f animations:^{
+        p.transform = CGAffineTransformIdentity;
+        p.alpha = 1.0f;
+    }];
+}
+
++ (void)dismissPanel {
+    if (!gPanel) return;
+    UIView *p = gPanel;
+    gPanel = nil;
+    [UIView animateWithDuration:0.2f animations:^{
+        p.alpha = 0.0f;
+        p.transform = CGAffineTransformMakeTranslation(0, 40);
+    } completion:^(BOOL finished) { [p removeFromSuperview]; }];
+}
+
++ (void)updatePanelSelection {
+    if (!gPanel) return;
+    NSArray *styles = @[@"light", @"dark", @"tinted"];
+    UIColor *accent = [UIColor colorWithRed:0.20f green:0.50f blue:1.00f alpha:0.9f];
+    for (int i = 0; i < 3; i++) {
+        UIButton *b = (UIButton *)[gPanel viewWithTag:100 + i];
+        BOOL sel = [gStyle isEqualToString:styles[i]];
+        b.backgroundColor = sel ? accent : [UIColor colorWithWhite:0.18f alpha:1.0f];
+    }
+    for (int j = 0; j < kColorCount; j++) {
+        UIButton *b = (UIButton *)[gPanel viewWithTag:200 + j];
+        float r, g, bl;
+        ParseHex(kColorHexes[j], &r, &g, &bl);
+        BOOL sel = fabsf(r - gTintR) < 0.02f && fabsf(g - gTintG) < 0.02f && fabsf(bl - gTintB) < 0.02f;
+        b.layer.borderColor = sel ? [UIColor whiteColor].CGColor : [UIColor clearColor].CGColor;
+    }
+    UIButton *lab = (UIButton *)[gPanel viewWithTag:900];
+    [lab setTitle:(gHideLabels ? @"Подписи: показывать" : @"Подписи: скрыть") forState:UIControlStateNormal];
+    lab.backgroundColor = gHideLabels ? accent : [UIColor colorWithWhite:0.18f alpha:1.0f];
+}
+
++ (NSString *)styleForTag:(NSInteger)tag {
+    return @[@"light", @"dark", @"tinted"][tag - 100];
+}
+
++ (void)tapStyle:(UIButton *)b {
+    gStyle = [self styleForTag:b.tag];
+    SaveAll();
+    [self updatePanelSelection];
+}
+
++ (void)tapColor:(UIButton *)b {
+    ParseHex(kColorHexes[b.tag - 200], &gTintR, &gTintG, &gTintB);
+    SaveAll();
+    [self updatePanelSelection];
+}
+
++ (void)tapLabels:(UIButton *)b {
+    gHideLabels = !gHideLabels;
+    SaveAll();
+    [self updatePanelSelection];
+    [self refreshLabels];
+}
+
++ (void)tapClose:(id)sender { [self dismissPanel]; }
+
++ (void)refreshLabels {
+    UIWindow *w = [self mainWindow];
+    if (!w) return;
+    CGFloat want = gHideLabels ? 0.0f : 1.0f;
+    NSMutableArray *stack = [NSMutableArray arrayWithObject:w];
+    while (stack.count) {
+        UIView *v = stack.lastObject;
+        [stack removeLastObject];
+        if ([v isKindOfClass:[SBIconLabelView class]]) v.alpha = want;
+        for (UIView *s in v.subviews) [stack addObject:s];
+    }
+    if (gImageViews) {
+        for (SBIconImageView *v in gImageViews) {
+            [v setNeedsLayout];
+            [v layoutIfNeeded];
+        }
+    }
+}
+
++ (void)applyAll {
+    if (gImageViews) {
+        for (SBIconImageView *v in gImageViews) [v t18Reapply];
+    }
+    [self refreshLabels];
+}
+
+@end
+
+// ---------- Хуки ----------
+
+%hook SBIconImageView
+
+- (void)layoutSubviews {
+    %orig;
+    if (self.bounds.size.width < 20) return;
+    if (!gImageViews) gImageViews = [NSHashTable weakObjectsHashTable];
+    [gImageViews addObject:self];
+
+    // при скрытых подписях не даём иконке разрастаться
+    if (!gHideLabels) {
+        if (self.bounds.size.width > 10 && self.bounds.size.height > 10) {
+            gIconW = self.bounds.size.width;
+            gIconH = self.bounds.size.height;
+        }
+    } else if (gIconW > 0.0f && gIconH > 0.0f) {
+        if (fabsf(self.bounds.size.width - gIconW) > 0.5f ||
+            fabsf(self.bounds.size.height - gIconH) > 0.5f) {
+            CGRect f = self.frame;
+            f.size.width = gIconW;
+            f.size.height = gIconH;
+            self.frame = f;
+        }
+    }
+
+    if (!self.t18Overlay) {
+        UIImageView *ov = [[UIImageView alloc] initWithFrame:self.bounds];
+        ov.userInteractionEnabled = NO;
+        ov.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        ov.layer.cornerRadius = self.layer.cornerRadius;
+        ov.layer.masksToBounds = YES;
+        ov.contentMode = UIViewContentModeScaleToFill;
+        [self addSubview:ov];
+        self.t18Overlay = ov;
+        self.t18Stamp = 0;
+    }
+    UIImage *cur = [self displayedImage];
+    if (self.t18Stamp != gStamp || (NSInteger)cur != self.t18LastSrc) [self t18Reapply];
+}
+
+%new
+- (void)t18Reapply {
+    UIImage *src = [self displayedImage];
+    if (!src) { self.t18Stamp = 0; return; }
+    if (self.t18Stamp == gStamp && (NSInteger)src == self.t18LastSrc) return;
+    self.t18Stamp = gStamp;
+    UIImage *newImg = StylizeCached(src);
+    if (!newImg) {
+        self.t18Overlay.hidden = YES;
+        self.t18LastSrc = 0;
+        return;
+    }
+    self.t18Overlay.image = newImg;
+    self.t18Overlay.hidden = NO;
+    self.t18LastSrc = (NSInteger)src;
+}
+
+%end
+
+%hook SBIconLabelView
+
+- (void)layoutSubviews {
+    %orig;
+    CGFloat want = gHideLabels ? 0.0f : 1.0f;
+    if (self.alpha != want) self.alpha = want;
+}
+
+%end
+
+%hook SpringBoard
+
+- (void)applicationDidFinishLaunching:(id)app {
+    %orig;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [T18UI install];
+    });
+}
+
+%end
+
+// ---------- Реакция на изменения ----------
+
+static void NotifCB(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef userInfo) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        LoadPrefs();
+        gStamp++;
+        [T18UI applyAll];
+    });
+}
+
+%ctor {
+    LoadPrefs();
+    CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinCenter(), NULL, NotifCB,
+                                    (__bridge CFStringRef)kNotify, NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+}
