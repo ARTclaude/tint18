@@ -1,17 +1,17 @@
-// Tint18 v0.7 — стили иконок в духе iOS 18: светлые / тёмные / тонированные
+// Tint18 v0.8 — стили иконок в духе iOS 18: светлые / тёмные / тонированные
 // Панель на рабочем столе (T18UI) + страница в Настройках.
 // iOS 15.x, rootless (Dopamine / ElleKit)
 //
-// Изменения v0.7 (по краш-логу SpringBoard-2026-12-05-224213):
-//  - УБРАН прямой вызов [self displayedImage]: на iOS 15.8.8 у SBIconImageView
-//    этого селектора нет -> doesNotRecognizeSelector -> падение SpringBoard
-//    при переключении тумблера. Теперь изображение берёт безопасный
-//    t18GetImage (перебор селекторов через respondsToSelector).
-//  - applyAll и refreshLabels работают по снимку списка, каждый вызов
-//    защищён @try и проверкой respondsToSelector.
-//  - @try-страховка в layoutSubviews, t18Reapply и блоке уведомлений.
-//  - Защита от рекурсии разметки (gFixingFrame) вокруг смены frame иконки.
-//  - Объявление displayedImage удалено из @interface (больше не вызываем).
+// Изменения v0.8 (твик жил, но ничего не применял):
+//  - t18GetImage теперь находит изображение даже когда SBIconImageView не
+//    отвечает ни на один селектор: пробуем селекторы -> self как UIImageView
+//    -> обход subviews -> обход слоёв (layer.contents как CGImage).
+//  - Сравнение источника и наложенного слоя ведётся по CGImageRef, а не по
+//    указателю UIImage: указатель UIImage меняется при каждом обходе слоёв.
+//  - Подписи: если SBIconLabelView не найден, скрываем вью с «Label» в имени
+//    класса рядом с иконкой (страховочный путь t18ApplyLabelsNear).
+//  - Сохранены: защита от рекурсии разметки, @try-страховка, отложенный
+//    MSHookMessageEx, notify_post вместо CFNotificationCenter.
 
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
@@ -228,24 +228,101 @@ static UIImage *StylizeCached(UIImage *src) {
 }
 
 // Безопасное получение текущего изображения иконки.
-// На iOS 15.8.8 у SBIconImageView нет селектора displayedImage — перебираем
-// известные варианты и берём тот, который объект реально поддерживает.
+// На iOS 15.8.8 SBIconImageView не отвечает на известные нам селекторы
+// и не является UIImageView, поэтому добавляем обход subviews и слоёв.
 
 static UIImage *t18GetImage(SBIconImageView *v) {
-    static NSArray<NSString *> *names = nil;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        names = @[@"displayedImage", @"iconImage", @"currentImage",
-                  @"_image", @"image", @"lastIconImage"];
-    });
-    for (NSString *n in names) {
-        SEL sel = NSSelectorFromString(n);
-        if ([v respondsToSelector:sel]) {
-            UIImage *img = ((UIImage *(*)(id, SEL))objc_msgSend)(v, sel);
-            if ([img isKindOfClass:[UIImage class]]) return img;
+    if (!v) return nil;
+    @try {
+        // 1) прямые селекторы (какие найдутся на этой прошивке)
+        static NSArray<NSString *> *names = nil;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            names = @[@"displayedImage", @"iconImage", @"currentImage", @"image",
+                      @"_image", @"lastIconImage", @"_iconImage", @"imageForDisplay"];
+        });
+        for (NSString *n in names) {
+            SEL sel = NSSelectorFromString(n);
+            if ([v respondsToSelector:sel]) {
+                id img = ((id (*)(id, SEL))objc_msgSend)(v, sel);
+                if ([img isKindOfClass:[UIImage class]]) return img;
+            }
         }
+
+        // 2) сам виджет — на некоторых прошивках это UIImageView
+        if ([v isKindOfClass:[UIImageView class]]) {
+            UIImage *im = [(UIImageView *)v image];
+            if (im) return im;
+        }
+
+        // 3) обход subviews: ищем вложенный UIImageView (не наш оверлей)
+        CALayer *ovLayer = v.t18Overlay ? v.t18Overlay.layer : nil;
+        NSMutableArray *stack = [NSMutableArray arrayWithObject:v];
+        int guard = 0;
+        while (stack.count && guard++ < 200) {
+            UIView *u = stack.lastObject;
+            [stack removeLastObject];
+            for (UIView *s in u.subviews) {
+                if (s == v.t18Overlay) continue;
+                if ([s isKindOfClass:[UIImageView class]]) {
+                    UIImage *im = [(UIImageView *)s image];
+                    if (im) return im;
+                }
+                [stack addObject:s];
+            }
+        }
+
+        // 4) обход слоёв: иконка может рисоваться прямо в layer.contents
+        NSMutableArray *lstack = [NSMutableArray arrayWithObject:v.layer];
+        guard = 0;
+        while (lstack.count && guard++ < 200) {
+            CALayer *l = lstack.lastObject;
+            [lstack removeLastObject];
+            if (l == ovLayer) continue;
+            id c = l.contents;
+            if (c && CFGetTypeID((__bridge CFTypeRef)c) == CGImageGetTypeID()) {
+                CGImageRef cg = (__bridge CGImageRef)c;
+                CGFloat sc = [UIScreen mainScreen].scale;
+                return [UIImage imageWithCGImage:cg scale:sc orientation:UIImageOrientationUp];
+            }
+            if (l.sublayers) [lstack addObjectsFromArray:l.sublayers];
+        }
+    } @catch (NSException *e) {
+        return nil;
     }
     return nil;
+}
+
+// ---------- Подписи: страховка, если класс подписи не найден ----------
+
+// Ищем вью с «Label» в имени класса рядом с иконкой и управляем их альфой.
+// Вызывается из разметки иконки (только для скрытия) и из refreshLabels (оба
+// направления). При показе альфу не форсируем в разметке, чтобы не мешать
+// системным анимациям — восстановление делается один раз по переключению.
+
+static void t18ApplyLabelsNear(UIView *icon, BOOL hide) {
+    if (!icon) return;
+    CGFloat want = hide ? 0.0f : 1.0f;
+    UIView *root = icon.superview ?: icon;
+    UIView *root2 = root.superview ?: root;
+    for (UIView *container in [NSArray arrayWithObjects:root, root2, nil]) {
+        if (!container) continue;
+        NSMutableArray *stack = [NSMutableArray arrayWithObject:container];
+        int guard = 0;
+        while (stack.count && guard++ < 300) {
+            UIView *u = stack.lastObject;
+            [stack removeLastObject];
+            for (UIView *s in u.subviews) {
+                if (!s) continue;
+                NSString *cls = NSStringFromClass([s class]);
+                if ([cls containsString:@"Label"] || [cls containsString:@"label"]) {
+                    if (s.alpha != want) s.alpha = want;
+                } else {
+                    [stack addObject:s];
+                }
+            }
+        }
+    }
 }
 
 // ---------- Панель управления ----------
@@ -444,13 +521,14 @@ static UIView *gPanel = nil;
         if (gLabelClass && [v isKindOfClass:gLabelClass]) v.alpha = want;
         for (UIView *s in v.subviews) [stack addObject:s];
     }
-    // заставить иконки пересчитать размер прямо сейчас (по снимку списка)
+    // страховка: подписи рядом с каждой известной иконкой (оба направления)
     if (gImageViews) {
         NSArray *snap = [gImageViews allObjects];
         for (UIView *v in snap) {
             if (!v) continue;
             @try {
                 if ([v isKindOfClass:NSClassFromString(@"SBIconImageView")]) {
+                    t18ApplyLabelsNear(v, gHideLabels);
                     [v setNeedsLayout];
                     [v layoutIfNeeded];
                 }
@@ -516,6 +594,9 @@ static UIView *gPanel = nil;
             }
         }
 
+        // страховка скрытия подписей, если класс подписи не найден
+        if (gHideLabels) t18ApplyLabelsNear(self, YES);
+
         if (!self.t18Overlay) {
             UIImageView *ov = [[UIImageView alloc] initWithFrame:self.bounds];
             ov.userInteractionEnabled = NO;
@@ -528,7 +609,7 @@ static UIView *gPanel = nil;
             self.t18Stamp = 0;
         }
         UIImage *cur = t18GetImage(self);
-        if (self.t18Stamp != gStamp || (NSInteger)cur != self.t18LastSrc) [self t18Reapply];
+        if (self.t18Stamp != gStamp || (NSInteger)cur.CGImage != self.t18LastSrc) [self t18Reapply];
     } @catch (NSException *e) {
         // разметка иконок никогда не роняет SpringBoard
     }
@@ -539,7 +620,7 @@ static UIView *gPanel = nil;
     @try {
         UIImage *src = t18GetImage(self);
         if (!src) { self.t18Stamp = 0; return; }
-        if (self.t18Stamp == gStamp && (NSInteger)src == self.t18LastSrc) return;
+        if (self.t18Stamp == gStamp && (NSInteger)src.CGImage == self.t18LastSrc) return;
         self.t18Stamp = gStamp;
         UIImage *newImg = StylizeCached(src);
         if (!newImg) {
@@ -549,7 +630,7 @@ static UIView *gPanel = nil;
         }
         self.t18Overlay.image = newImg;
         self.t18Overlay.hidden = NO;
-        self.t18LastSrc = (NSInteger)src;
+        self.t18LastSrc = (NSInteger)src.CGImage;
     } @catch (NSException *e) {
         self.t18Stamp = 0;
     }
@@ -580,7 +661,7 @@ static void t18_labelLayout(id self, SEL _cmd) {
 
 %end
 
-// ---------- Реакция на изменения (из панели и из Настроек) ----------
+// ---------- Реакция на изменения (из панели и из Настройок) ----------
 
 static int gNotifyToken = 0;
 
@@ -588,6 +669,7 @@ static int gNotifyToken = 0;
     LoadPrefs();
     // Подключаем хук подписей только если класс реально существует
     gLabelClass = NSClassFromString(@"SBIconLabelView");
+    if (!gLabelClass) gLabelClass = NSClassFromString(@"SBIconLabel");
     if (gLabelClass) {
         MSHookMessageEx(gLabelClass, @selector(layoutSubviews), (IMP)t18_labelLayout, (IMP *)&t18_origLabelLayout);
     }
