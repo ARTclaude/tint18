@@ -1,254 +1,610 @@
-// Tint18 v0.9.1 — возврат к рабочей основе + фикс растяжения и выключения
-#import <Foundation/Foundation.h>
+// Tint18 — Tweak.x, версия v1.0 (исправленная сборка)
+// Ключи настроек: enabled, iconStyle (none/dark/light/color), tintColor (#RRGGBB), hideLabels, bigIcons
 #import <UIKit/UIKit.h>
-#import <objc/runtime.h>
-#import <objc/message.h>
+#import <Foundation/Foundation.h>
+#import <QuartzCore/QuartzCore.h>
 #import <notify.h>
 #import <math.h>
-#import <stdio.h>
+#import <objc/runtime.h>
+#import <objc/message.h>
 
 extern void MSHookMessageEx(Class cls, SEL sel, IMP hook, IMP *old);
 
-static NSString *const kPrefsPath = @"/var/jb/var/mobile/Library/Preferences/com.tint18.prefs.plist";
-static NSString *const kNotify = @"com.tint18.changed";
+#if !__has_feature(objc_arc)
+  #define T18_RETAIN(obj)      [obj retain]
+  #define T18_RELEASE(obj)     [obj release]
+  #define T18_AUTORELEASE(obj) [obj autorelease]
+#else
+  #define T18_RETAIN(obj)      obj
+  #define T18_RELEASE(obj)     ((void)obj)
+  #define T18_AUTORELEASE(obj) obj
+#endif
 
-// 0 = обычные, 1 = тёмные, 2 = тонированные
-static int gStyle = 0;
-static NSString *gColorHex = @"#7A5CFF";
-static BOOL gEnabled = YES;
-static BOOL gHideLabels = NO;
-static BOOL gBigIcons = NO;
+static NSString * const kT18PlistPath   = @"/var/mobile/Library/Preferences/com.tint18.prefs.plist";
+static NSString * const kT18NotifyName  = @"com.tint18.notify.prefsChanged";
+static NSString * const kT18OverlayName = @"Tint18Overlay";
 
-static BOOL gFixingFrame = NO;
-static SEL gImageSel = NULL;
-static NSMutableDictionary *gCache = nil;
-static int gNotifyToken = 0;
-static const void *kOrigFrameKey = &kOrigFrameKey;
+static char kT18OrigFrameKey = 0;
+static char kT18CacheImgKey  = 0;
+static char kT18CacheKeyKey  = 0;
 
-static void t18LoadSettings(void);
-static void t18Refresh(void);
-static void t18RefreshDelayed(void);
+static NSMutableDictionary *gPrefs = nil;
+static IMP  t18_origLabelLayout = NULL;
+static int  gLabelHookInstalled = 0;
+static int  gFixingFrame = 0;
+static int  gNotifyToken = 0;
+static NSTimer  *t18PollTimer = nil;
+static NSString *gLastPrefsDesc = nil;
 
-static void t18LoadSettings(void) {
-    gEnabled = YES; gStyle = 0; gColorHex = @"#7A5CFF"; gHideLabels = NO; gBigIcons = NO;
-    NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:kPrefsPath];
-    if (d) {
-        id e = [d objectForKey:@"enabled"];
-        if (e) gEnabled = [e boolValue];
-        id s = [d objectForKey:@"style"];
-        if (s) gStyle = [s intValue];
-        id c = [d objectForKey:@"color"];
-        if ([c isKindOfClass:[NSString class]]) gColorHex = c;
-        id h = [d objectForKey:@"hideLabels"];
-        if (h) gHideLabels = [h boolValue];
-        id b = [d objectForKey:@"bigIcons"];
-        if (b) gBigIcons = [b boolValue];
-    }
-    if (gStyle < 0 || gStyle > 2) gStyle = 0;
+static NSMutableArray *t18StyleButtons = nil;
+static NSMutableArray *t18ColorButtons = nil;
+static UISwitch *t18SwEnabled = nil;
+static UISwitch *t18SwLabels  = nil;
+static UISwitch *t18SwBig     = nil;
+
+static void SaveAll(void);
+static void t18ReloadPrefs(void);
+static void t18ApplyAllSoon(void);
+static void t18PollTick(NSTimer *t);
+static UIColor *t18ColorFromHex(NSString *hex);
+
+#pragma mark - Класс панели (объявление)
+
+@interface T18PanelController : NSObject
++ (instancetype)shared;
+- (void)installFloat;
+- (void)toggle;
+- (void)refreshState;
+- (void)buildPanel;
+- (void)styleTapped:(id)sender;
+- (void)colorTapped:(id)sender;
+- (void)switchChanged:(id)sender;
+- (void)closeTapped:(id)sender;
+@end
+
+#pragma mark - Настройки
+
+static NSMutableDictionary *t18Prefs(void) {
+  if (!gPrefs) {
+    NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:kT18PlistPath];
+    gPrefs = T18_RETAIN(d ? [d mutableCopy] : [NSMutableDictionary dictionary]);
+  }
+  return gPrefs;
+}
+
+static void t18ReloadPrefs(void) {
+  if (gPrefs) { T18_RELEASE(gPrefs); gPrefs = nil; }
+  NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:kT18PlistPath];
+  gPrefs = T18_RETAIN(d ? [d mutableCopy] : [NSMutableDictionary dictionary]);
+}
+
+static BOOL t18On(void) {
+  id v = [t18Prefs() objectForKey:@"enabled"];
+  return v ? [v boolValue] : YES;
+}
+static BOOL t18HideLabels(void) { return [[t18Prefs() objectForKey:@"hideLabels"] boolValue]; }
+static BOOL t18BigIcons(void)   { return [[t18Prefs() objectForKey:@"bigIcons"]   boolValue]; }
+static NSString *t18Style(void)     { return [t18Prefs() objectForKey:@"iconStyle"] ?: @"none"; }
+static NSString *t18ColorHex(void)  { return [t18Prefs() objectForKey:@"tintColor"] ?: @"#FF5500"; }
+
+static void SaveAll(void) {
+  if (!gPrefs) t18ReloadPrefs();
+  [gPrefs writeToFile:kT18PlistPath atomically:YES];
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    notify_post(kT18NotifyName.UTF8String);
+  });
+}
+
+static NSArray *t18Swatches(void) {
+  static NSArray *list = nil;
+  if (!list) list = T18_RETAIN([@[@"#FF5500", @"#FFB300", @"#33CC66", @"#00A8FF", @"#5A5AFF", @"#AA55FF", @"#FF55A8", @"#FF3B30"] copy]);
+  return list;
+}
+static NSArray *t18StyleNames(void) {
+  static NSArray *list = nil;
+  if (!list) list = T18_RETAIN([@[@"none", @"dark", @"light", @"color"] copy]);
+  return list;
+}
+static NSArray *t18StyleTitles(void) {
+  static NSArray *list = nil;
+  if (!list) list = T18_RETAIN([@[@"Выкл", @"Тёмные", @"Светлые", @"Цвет"] copy]);
+  return list;
 }
 
 static UIColor *t18ColorFromHex(NSString *hex) {
-    if (!hex || hex.length < 7) return [UIColor colorWithRed:0.48 green:0.36 blue:1.0 alpha:1.0];
-    NSString *h = [hex stringByReplacingOccurrencesOfString:@"#" withString:@""];
-    if (h.length != 6) return [UIColor colorWithRed:0.48 green:0.36 blue:1.0 alpha:1.0];
-    unsigned int r = 0, g = 0, b = 0;
-    sscanf([[h substringWithRange:NSMakeRange(0, 2)] UTF8String], "%x", &r);
-    sscanf([[h substringWithRange:NSMakeRange(2, 2)] UTF8String], "%x", &g);
-    sscanf([[h substringWithRange:NSMakeRange(4, 2)] UTF8String], "%x", &b);
-    return [UIColor colorWithRed:r / 255.0 green:g / 255.0 blue:b / 255.0 alpha:1.0];
+  if (!hex) return [UIColor colorWithRed:1.0 green:0.4 blue:0.0 alpha:1.0];
+  NSString *s = [[hex stringByReplacingOccurrencesOfString:@"#" withString:@""] uppercaseString];
+  unsigned value = 0;
+  [[NSScanner scannerWithString:s] scanHexInt:&value];
+  return [UIColor colorWithRed:((value >> 16) & 0xFF) / 255.0
+                         green:((value >> 8) & 0xFF) / 255.0
+                          blue:(value & 0xFF) / 255.0
+                         alpha:1.0];
 }
 
-static UIImage *t18Render(UIImage *src) {
-    if (!src || gStyle == 0) return src;
-    CGImageRef ref = src.CGImage;
-    if (!ref) return src;
-    NSString *key = [NSString stringWithFormat:@"cg-%lu", (unsigned long)ref];
-    UIImage *cached = [gCache objectForKey:key];
-    if (cached) return cached;
-    CGFloat scale = src.scale > 0 ? src.scale : 1.0;
-    CGFloat pw = src.size.width * scale;
-    CGFloat ph = src.size.height * scale;
-    if (pw < 1 || ph < 1) return src;
-    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
-    CGContextRef ctx = CGBitmapContextCreate(NULL, (size_t)pw, (size_t)ph, 8, 0, space, kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
-    CGColorSpaceRelease(space);
-    if (!ctx) return src;
-    CGContextDrawImage(ctx, CGRectMake(0, 0, pw, ph), ref);
-    // убрать цвет, оставить яркость
-    CGContextSetFillColorWithColor(ctx, [UIColor whiteColor].CGColor);
-    CGContextSetBlendMode(ctx, kCGBlendModeSaturation);
-    CGContextFillRect(ctx, CGRectMake(0, 0, pw, ph));
-    // наложить цвет только поверх непрозрачного
-    CGContextSetBlendMode(ctx, kCGBlendModeSourceAtop);
-    if (gStyle == 1) {
-        CGContextSetFillColorWithColor(ctx, [UIColor colorWithWhite:0.06 alpha:1.0].CGColor);
-    } else {
-        CGContextSetFillColorWithColor(ctx, t18ColorFromHex(gColorHex).CGColor);
-    }
-    CGContextFillRect(ctx, CGRectMake(0, 0, pw, ph));
-    CGImageRef out = CGBitmapContextCreateImage(ctx);
+#pragma mark - Обработка иконок
+
+static UIImage *t18ProcessImage(UIImage *src) {
+  if (!src) return nil;
+  NSString *style = t18Style();
+  CGImageRef cg = src.CGImage;
+  if (!cg) return nil;
+  size_t w = CGImageGetWidth(cg);
+  size_t h = CGImageGetHeight(cg);
+  if (w == 0 || h == 0) return nil;
+  CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+  CGContextRef ctx = CGBitmapContextCreate(NULL, w, h, 8, 0, space, kCGImageAlphaPremultipliedLast);
+  CGColorSpaceRelease(space);
+  if (!ctx) return nil;
+  CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+  CGRect rect = CGRectMake(0, 0, (CGFloat)w, (CGFloat)h);
+  CGContextDrawImage(ctx, rect, cg);
+  CGContextSetBlendMode(ctx, kCGBlendModeNormal);
+  if ([style isEqualToString:@"dark"]) {
+    CGContextSetRGBFillColor(ctx, 0.0, 0.0, 0.0, 0.55);
+    CGContextFillRect(ctx, rect);
+  } else if ([style isEqualToString:@"light"]) {
+    CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 0.45);
+    CGContextFillRect(ctx, rect);
+  } else if ([style isEqualToString:@"color"]) {
+    UIColor *c = t18ColorFromHex(t18ColorHex());
+    CGFloat cr = 0, cg2 = 0, cb = 0, ca = 1;
+    [c getRed:&cr green:&cg2 blue:&cb alpha:&ca];
+    CGContextSetBlendMode(ctx, kCGBlendModeMultiply);
+    CGContextSetRGBFillColor(ctx, cr, cg2, cb, 1.0);
+    CGContextFillRect(ctx, rect);
+    CGContextSetBlendMode(ctx, kCGBlendModeNormal);
+  } else {
     CGContextRelease(ctx);
-    if (!out) return src;
-    UIImage *img = [UIImage imageWithCGImage:out scale:scale orientation:UIImageOrientationUp];
-    CGImageRelease(out);
-    if (img) [gCache setObject:img forKey:key];
-    return img ?: src;
-}
-
-// безопасный поиск картинки иконки: перебираем селекторы, ни один не зовём вслепую
-static UIImage *t18GetImage(UIView *iconView) {
-    if (!iconView) return nil;
-    if (gImageSel) {
-        if ((void *)gImageSel == (void *)@selector(t18_noneSel)) return nil;
-        if ([iconView respondsToSelector:gImageSel]) {
-            return ((UIImage *(*)(id, SEL))objc_msgSend)(iconView, gImageSel);
-        }
-        return nil;
-    }
-    NSArray<NSString *> *names = @[@"displayedImage", @"iconImage", @"currentImage", @"image"];
-    for (NSString *n in names) {
-        SEL s = NSSelectorFromString(n);
-        if ([iconView respondsToSelector:s]) {
-            gImageSel = s;
-            return ((UIImage *(*)(id, SEL))objc_msgSend)(iconView, s);
-        }
-    }
-    gImageSel = (SEL)@selector(t18_noneSel);
     return nil;
+  }
+  CGImageRef out = CGBitmapContextCreateImage(ctx);
+  CGContextRelease(ctx);
+  UIImage *img = [[UIImage alloc] initWithCGImage:out scale:src.scale orientation:UIImageOrientationUp];
+  CGImageRelease(out);
+  return T18_AUTORELEASE(img);
 }
 
-static void t18Walk(UIView *v, int depth) {
-    if (!v || depth > 12) return;
-    Class iconClass = NSClassFromString(@"SBIconImageView");
-    if (iconClass && [v isKindOfClass:iconClass]) {
-        [v setNeedsLayout];
-        [v layoutIfNeeded];
-        // страховка для подписей, если классовый хук не встал
-        Class labelClass = NSClassFromString(@"SBIconLabel");
-        if (!labelClass) labelClass = NSClassFromString(@"SBIconLabelView");
-        for (UIView *c in v.subviews) {
-            NSString *cn = NSStringFromClass([c class]);
-            BOOL isLabel = (labelClass && [c isKindOfClass:labelClass]) ||
-                           ([cn containsString:@"Label"] && [c isKindOfClass:[UILabel class]]);
-            if (isLabel) {
-                CGFloat a = (gEnabled && gHideLabels) ? 0.0 : 1.0;
-                if (c.alpha != a) c.alpha = a;
-            }
-        }
+static SEL gImageSel = nil;
+
+static UIImage *t18GetImage(id self) {
+  if (!self) return nil;
+  @try {
+    if (!gImageSel) {
+      NSArray *names = @[@"image", @"displayedImage", @"iconImage", @"currentImage"];
+      for (NSString *n in names) {
+        SEL s = NSSelectorFromString(n);
+        if ([self respondsToSelector:s]) { gImageSel = s; break; }
+      }
     }
-    for (UIView *c in v.subviews) t18Walk(c, depth + 1);
+    if (gImageSel) {
+      UIImage *(*msgSendImage)(id, SEL) = (UIImage *(*)(id, SEL))objc_msgSend;
+      UIImage *img = msgSendImage(self, gImageSel);
+      if ([img isKindOfClass:[UIImage class]]) return img;
+    }
+    for (UIView *v in [(UIView *)self subviews]) {
+      if ([v isKindOfClass:[UIImageView class]]) {
+        UIImageView *iv = (UIImageView *)v;
+        if (iv.image) return iv.image;
+      }
+    }
+  } @catch (NSException *e) {}
+  return nil;
 }
 
-static void t18Refresh(void) {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        @try {
-            for (UIWindow *w in [UIApplication sharedApplication].windows) {
-                t18Walk(w, 0);
-            }
-        } @catch (NSException *e) { }
-    });
+static void t18RemoveOverlay(id self) {
+  @try {
+    UIView *v = (UIView *)self;
+    NSMutableArray *toRemove = [NSMutableArray array];
+    for (CALayer *l in v.layer.sublayers) {
+      if ([l.name isEqualToString:kT18OverlayName]) [toRemove addObject:l];
+    }
+    for (CALayer *l in toRemove) [l removeFromSuperlayer];
+  } @catch (NSException *e) {}
 }
 
-static void t18RefreshDelayed(void) {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{ t18Refresh(); });
+static void t18ApplyOverlay(id self) {
+  @try {
+    UIView *v = (UIView *)self;
+    NSString *style = t18On() ? t18Style() : @"none";
+    if ([style isEqualToString:@"none"]) { t18RemoveOverlay(self); return; }
+    UIImage *src = t18GetImage(self);
+    if (!src) { t18RemoveOverlay(self); return; }
+
+    NSString *cacheKey = [NSString stringWithFormat:@"%p|%@", src, style];
+    if ([style isEqualToString:@"color"]) {
+      cacheKey = [cacheKey stringByAppendingFormat:@"|%@", t18ColorHex()];
+    }
+    UIImage *cached = objc_getAssociatedObject(self, &kT18CacheImgKey);
+    NSString *cachedKey = objc_getAssociatedObject(self, &kT18CacheKeyKey);
+    UIImage *img = cached;
+    if (!img || ![cachedKey isEqualToString:cacheKey]) {
+      img = t18ProcessImage(src);
+      if (!img) { t18RemoveOverlay(self); return; }
+      objc_setAssociatedObject(self, &kT18CacheImgKey, img, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+      objc_setAssociatedObject(self, &kT18CacheKeyKey, cacheKey, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+
+    CALayer *overlay = nil;
+    for (CALayer *l in v.layer.sublayers) {
+      if ([l.name isEqualToString:kT18OverlayName]) { overlay = l; break; }
+    }
+    if (!overlay) {
+      overlay = T18_AUTORELEASE([[CALayer alloc] init]);
+      overlay.name = kT18OverlayName;
+      [v.layer addSublayer:overlay];
+    }
+    overlay.zPosition = 999.0;
+    overlay.contents = (id)img.CGImage;
+    overlay.contentsScale = src.scale;
+    overlay.frame = v.bounds;
+    overlay.cornerRadius = v.layer.cornerRadius;
+    overlay.masksToBounds = YES;
+  } @catch (NSException *e) {}
 }
 
-// вызывается из нашей страницы настроек после записи plist
-__attribute__((unused)) static void SaveAll(void) {
-    t18LoadSettings();
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        notify_post(kNotify.UTF8String);
-        t18Refresh();
-        t18RefreshDelayed();
-    });
+static void t18AdjustFrame(id self) {
+  @try {
+    UIView *v = (UIView *)self;
+    NSValue *orig = objc_getAssociatedObject(self, &kT18OrigFrameKey);
+    if (!t18On() || !t18BigIcons()) {
+      if (orig) {
+        CGRect of = [orig CGRectValue];
+        if (fabs(of.origin.x - v.frame.origin.x) > 0.5 || fabs(of.origin.y - v.frame.origin.y) > 0.5 ||
+            fabs(of.size.width - v.frame.size.width) > 0.5 || fabs(of.size.height - v.frame.size.height) > 0.5) {
+          [UIView performWithoutAnimation:^{ v.frame = of; }];
+        }
+        objc_setAssociatedObject(self, &kT18OrigFrameKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+      }
+      return;
+    }
+    if (!orig) {
+      orig = T18_AUTORELEASE([[NSValue alloc] initWithCGRect:v.frame]);
+      objc_setAssociatedObject(self, &kT18OrigFrameKey, orig, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    CGRect f = v.frame;
+    CGFloat side = MIN(f.size.width, f.size.height);
+    CGFloat newSide = side * 1.10;
+    if (fabs(newSide - f.size.width) < 0.5 && fabs(newSide - f.size.height) < 0.5) return;
+    [UIView performWithoutAnimation:^{
+      v.frame = CGRectMake(f.origin.x - (newSide - f.size.width) / 2.0,
+                           f.origin.y - (newSide - f.size.height) / 2.0,
+                           newSide, newSide);
+    }];
+  } @catch (NSException *e) {}
 }
 
-static void (*t18_origLabelLayout)(id, SEL);
+static void t18ApplyLabelsAround(id self) {
+  @try {
+    UIView *v = (UIView *)self;
+    UIView *container = v.superview ?: v;
+    for (UIView *s in container.subviews) {
+      NSString *cls = NSStringFromClass([s class]);
+      if ([cls containsString:@"Label"]) {
+        if (t18On() && t18HideLabels()) {
+          if (s.alpha > 0.0) s.alpha = 0.0;
+        } else if (s.alpha < 1.0) {
+          s.alpha = 1.0;
+        }
+      }
+    }
+  } @catch (NSException *e) {}
+}
 
-static void t18_labelLayout(id self, SEL _cmd) {
-    @try {
-        t18_origLabelLayout(self, _cmd);
-        UIView *lbl = (UIView *)self;
-        CGFloat a = (gEnabled && gHideLabels) ? 0.0 : 1.0;
-        if (lbl.alpha != a) lbl.alpha = a;
-    } @catch (NSException *e) { }
+#pragma mark - Хук подписей
+
+static void t18LabelLayoutHook(id self, SEL _cmd) {
+  if (t18_origLabelLayout) {
+    ((void (*)(id, SEL))t18_origLabelLayout)(self, _cmd);
+  }
+  @try {
+    if (t18On() && t18HideLabels()) {
+      [(UIView *)self setAlpha:0];
+    } else if ([(UIView *)self alpha] < 1.0) {
+      [(UIView *)self setAlpha:1];
+    }
+  } @catch (NSException *e) {}
 }
 
 static void t18InstallLabelHook(void) {
-    NSArray<NSString *> *names = @[@"SBIconLabel", @"SBIconLabelView"];
-    for (NSString *n in names) {
-        Class c = NSClassFromString(n);
-        if (c) {
-            MSHookMessageEx(c, @selector(layoutSubviews), (IMP)&t18_labelLayout, (IMP *)&t18_origLabelLayout);
-            return;
-        }
-    }
+  if (gLabelHookInstalled) return;
+  @try {
+    Class cls = NSClassFromString(@"SBIconLabelView");
+    if (!cls) cls = NSClassFromString(@"SBIconLabel");
+    if (!cls) return;
+    MSHookMessageEx(cls, @selector(layoutSubviews), (IMP)&t18LabelLayoutHook, &t18_origLabelLayout);
+    gLabelHookInstalled = 1;
+  } @catch (NSException *e) {}
 }
+
+#pragma mark - Полный проход
+
+static void t18WalkViews(UIView *v) {
+  @try {
+    NSString *cls = NSStringFromClass([v class]);
+    if ([cls containsString:@"SBIconImageView"]) {
+      t18ApplyOverlay(v);
+      t18AdjustFrame(v);
+      t18ApplyLabelsAround(v);
+    }
+    for (UIView *s in v.subviews) t18WalkViews(s);
+  } @catch (NSException *e) {}
+}
+
+static void t18ApplyAllNow(void) {
+  @try {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    for (UIWindow *w in [UIApplication sharedApplication].windows) {
+#pragma clang diagnostic pop
+      t18WalkViews(w);
+    }
+  } @catch (NSException *e) {}
+}
+
+static void t18ApplyAllSoon(void) {
+  dispatch_async(dispatch_get_main_queue(), ^{
+    t18ApplyAllNow();
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+      t18ApplyAllNow();
+    });
+  });
+}
+
+static void t18PollTick(NSTimer *t) {
+  @try {
+    NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:kT18PlistPath];
+    if (!d) return;
+    NSString *desc = [d description];
+    if (![desc isEqualToString:gLastPrefsDesc]) {
+      if (gLastPrefsDesc) T18_RELEASE(gLastPrefsDesc);
+      gLastPrefsDesc = T18_RETAIN(desc);
+      t18ReloadPrefs();
+      [[T18PanelController shared] refreshState];
+      t18ApplyAllSoon();
+    }
+  } @catch (NSException *e) {}
+}
+
+static UIWindow *t18FloatWindow = nil;
+static UIWindow *t18PanelWindow = nil;
+
+@implementation T18PanelController
+
++ (instancetype)shared {
+  static T18PanelController *s = nil;
+  if (!s) s = T18_RETAIN([[self alloc] init]);
+  return s;
+}
+
+- (void)installFloat {
+  if (t18FloatWindow) { [self refreshState]; return; }
+  CGRect s = [UIScreen mainScreen].bounds;
+  t18FloatWindow = T18_RETAIN([[UIWindow alloc] initWithFrame:CGRectMake(s.size.width - 52.0, s.size.height * 0.42, 44.0, 44.0)]);
+  t18FloatWindow.windowLevel = 2100.0;
+  t18FloatWindow.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.85];
+  t18FloatWindow.layer.cornerRadius = 12.0;
+  t18FloatWindow.layer.masksToBounds = YES;
+  t18FloatWindow.hidden = YES;
+
+  UIButton *btn = T18_RETAIN([[UIButton alloc] initWithFrame:t18FloatWindow.bounds]);
+  [btn setTitle:@"T" forState:UIControlStateNormal];
+  btn.titleLabel.font = [UIFont boldSystemFontOfSize:18.0];
+  [btn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+  btn.backgroundColor = [UIColor colorWithRed:1.0 green:0.4 blue:0.0 alpha:0.9];
+  btn.layer.cornerRadius = 12.0;
+  [btn addTarget:self action:@selector(toggle) forControlEvents:UIControlEventTouchUpInside];
+  [t18FloatWindow addSubview:btn];
+  [self refreshState];
+}
+
+- (void)toggle {
+  if (!t18PanelWindow) [self buildPanel];
+  t18PanelWindow.hidden = !t18PanelWindow.hidden;
+  if (!t18PanelWindow.hidden) [t18PanelWindow makeKeyAndVisible];
+  [self refreshState];
+}
+
+- (void)buildPanel {
+  CGRect s = [UIScreen mainScreen].bounds;
+  CGFloat pw = 300.0, ph = 430.0;
+  t18PanelWindow = T18_RETAIN([[UIWindow alloc] initWithFrame:CGRectMake((s.size.width - pw) / 2.0, (s.size.height - ph) / 2.0, pw, ph)]);
+  t18PanelWindow.windowLevel = 2150.0;
+  t18PanelWindow.backgroundColor = [UIColor colorWithWhite:0.05 alpha:0.95];
+  t18PanelWindow.layer.cornerRadius = 16.0;
+  t18PanelWindow.layer.masksToBounds = YES;
+  t18PanelWindow.layer.borderWidth = 1.0;
+  t18PanelWindow.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.15].CGColor;
+  t18PanelWindow.hidden = YES;
+
+  CGFloat x = 16.0, w = pw - 32.0;
+
+  UILabel *title = T18_AUTORELEASE([[UILabel alloc] initWithFrame:CGRectMake(x, 16.0, w - 40.0, 28.0)]);
+  title.text = @"Tint18";
+  title.font = [UIFont boldSystemFontOfSize:19.0];
+  title.textColor = [UIColor whiteColor];
+  [t18PanelWindow addSubview:title];
+
+  UIButton *close = T18_AUTORELEASE([[UIButton alloc] initWithFrame:CGRectMake(pw - 46.0, 12.0, 30.0, 30.0)]);
+  [close setTitle:@"✕" forState:UIControlStateNormal];
+  close.titleLabel.font = [UIFont systemFontOfSize:16.0];
+  [close setTitleColor:[UIColor colorWithWhite:1.0 alpha:0.8] forState:UIControlStateNormal];
+  [close addTarget:self action:@selector(closeTapped:) forControlEvents:UIControlEventTouchUpInside];
+  [t18PanelWindow addSubview:close];
+
+  t18StyleButtons = T18_RETAIN([[NSMutableArray alloc] init]);
+  NSArray *titles = t18StyleTitles();
+  CGFloat bw = (w - 18.0) / 4.0;
+  for (int i = 0; i < 4; i++) {
+    UIButton *b = T18_AUTORELEASE([[UIButton alloc] initWithFrame:CGRectMake(x + i * (bw + 6.0), 58.0, bw, 32.0)]);
+    [b setTitle:[titles objectAtIndex:i] forState:UIControlStateNormal];
+    b.titleLabel.font = [UIFont systemFontOfSize:12.0];
+    [b setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    b.layer.cornerRadius = 8.0;
+    b.layer.masksToBounds = YES;
+    b.tag = i;
+    [b addTarget:self action:@selector(styleTapped:) forControlEvents:UIControlEventTouchUpInside];
+    [t18PanelWindow addSubview:b];
+    [t18StyleButtons addObject:b];
+  }
+
+  t18ColorButtons = T18_RETAIN([[NSMutableArray alloc] init]);
+  NSArray *sw = t18Swatches();
+  for (int i = 0; i < 8; i++) {
+    UIButton *b = T18_AUTORELEASE([[UIButton alloc] initWithFrame:CGRectMake(x + i * 31.0, 106.0, 26.0, 26.0)]);
+    b.backgroundColor = t18ColorFromHex([sw objectAtIndex:i]);
+    b.layer.cornerRadius = 13.0;
+    b.layer.masksToBounds = YES;
+    b.tag = i;
+    [b addTarget:self action:@selector(colorTapped:) forControlEvents:UIControlEventTouchUpInside];
+    [t18PanelWindow addSubview:b];
+    [t18ColorButtons addObject:b];
+  }
+
+  t18SwEnabled = T18_RETAIN([[UISwitch alloc] initWithFrame:CGRectMake(pw - 67.0, 158.0, 51.0, 31.0)]);
+  t18SwEnabled.tag = 0;
+  t18SwEnabled.onTintColor = [UIColor colorWithRed:1.0 green:0.4 blue:0.0 alpha:1.0];
+  [t18SwEnabled addTarget:self action:@selector(switchChanged:) forControlEvents:UIControlEventValueChanged];
+  [t18PanelWindow addSubview:t18SwEnabled];
+
+  UILabel *l1 = T18_AUTORELEASE([[UILabel alloc] initWithFrame:CGRectMake(x, 164.0, pw - 90.0, 20.0)]);
+  l1.text = @"Включить твик";
+  l1.font = [UIFont systemFontOfSize:14.0];
+  l1.textColor = [UIColor whiteColor];
+  [t18PanelWindow addSubview:l1];
+
+  t18SwLabels = T18_RETAIN([[UISwitch alloc] initWithFrame:CGRectMake(pw - 67.0, 208.0, 51.0, 31.0)]);
+  t18SwLabels.tag = 1;
+  t18SwLabels.onTintColor = [UIColor colorWithRed:1.0 green:0.4 blue:0.0 alpha:1.0];
+  [t18SwLabels addTarget:self action:@selector(switchChanged:) forControlEvents:UIControlEventValueChanged];
+  [t18PanelWindow addSubview:t18SwLabels];
+
+  UILabel *l2 = T18_AUTORELEASE([[UILabel alloc] initWithFrame:CGRectMake(x, 214.0, pw - 90.0, 20.0)]);
+  l2.text = @"Убрать подписи";
+  l2.font = [UIFont systemFontOfSize:14.0];
+  l2.textColor = [UIColor whiteColor];
+  [t18PanelWindow addSubview:l2];
+
+  t18SwBig = T18_RETAIN([[UISwitch alloc] initWithFrame:CGRectMake(pw - 67.0, 258.0, 51.0, 31.0)]);
+  t18SwBig.tag = 2;
+  t18SwBig.onTintColor = [UIColor colorWithRed:1.0 green:0.4 blue:0.0 alpha:1.0];
+  [t18SwBig addTarget:self action:@selector(switchChanged:) forControlEvents:UIControlEventValueChanged];
+  [t18PanelWindow addSubview:t18SwBig];
+
+  UILabel *l3 = T18_AUTORELEASE([[UILabel alloc] initWithFrame:CGRectMake(x, 264.0, pw - 90.0, 20.0)]);
+  l3.text = @"Большие иконки";
+  l3.font = [UIFont systemFontOfSize:14.0];
+  l3.textColor = [UIColor whiteColor];
+  [t18PanelWindow addSubview:l3];
+
+  UILabel *hint = T18_AUTORELEASE([[UILabel alloc] initWithFrame:CGRectMake(x, 310.0, w, 100.0)]);
+  hint.text = @"Стиль и цвет — одним касанием. Переключатели дублируются на странице твика в Настройках системы.";
+  hint.font = [UIFont systemFontOfSize:12.0];
+  hint.textColor = [UIColor colorWithWhite:1.0 alpha:0.6];
+  hint.numberOfLines = 0;
+  [t18PanelWindow addSubview:hint];
+}
+
+- (void)refreshState {
+  if (t18FloatWindow) t18FloatWindow.hidden = !t18On();
+  if (!t18PanelWindow) return;
+  NSString *cur = t18Style();
+  for (int i = 0; i < (int)[t18StyleButtons count]; i++) {
+    UIButton *b = [t18StyleButtons objectAtIndex:i];
+    BOOL sel = [cur isEqualToString:[t18StyleNames() objectAtIndex:i]];
+    b.layer.backgroundColor = sel ? [UIColor colorWithRed:1.0 green:0.4 blue:0.0 alpha:0.9].CGColor
+                                  : [UIColor colorWithWhite:1.0 alpha:0.10].CGColor;
+  }
+  NSString *curColor = t18ColorHex();
+  for (int i = 0; i < (int)[t18ColorButtons count]; i++) {
+    UIButton *b = [t18ColorButtons objectAtIndex:i];
+    NSString *hex = [t18Swatches() objectAtIndex:i];
+    BOOL sel = [hex isEqualToString:curColor];
+    b.layer.borderWidth = sel ? 3.0 : 0.0;
+    b.layer.borderColor = [UIColor whiteColor].CGColor;
+  }
+  if (t18SwEnabled) t18SwEnabled.on = t18On();
+  if (t18SwLabels)  t18SwLabels.on  = t18HideLabels();
+  if (t18SwBig)     t18SwBig.on     = t18BigIcons();
+}
+
+- (void)styleTapped:(id)sender {
+  NSInteger idx = [(UIButton *)sender tag];
+  NSMutableDictionary *p = t18Prefs();
+  p[@"iconStyle"] = [t18StyleNames() objectAtIndex:idx];
+  SaveAll();
+  [self refreshState];
+  t18ApplyAllSoon();
+}
+
+- (void)colorTapped:(id)sender {
+  NSInteger idx = [(UIButton *)sender tag];
+  NSMutableDictionary *p = t18Prefs();
+  p[@"tintColor"] = [t18Swatches() objectAtIndex:idx];
+  p[@"iconStyle"] = @"color";
+  SaveAll();
+  [self refreshState];
+  t18ApplyAllSoon();
+}
+
+- (void)switchChanged:(id)sender {
+  UISwitch *sw = (UISwitch *)sender;
+  NSMutableDictionary *p = t18Prefs();
+  if (sw.tag == 0)      p[@"enabled"]    = @(sw.on);
+  else if (sw.tag == 1) p[@"hideLabels"] = @(sw.on);
+  else                  p[@"bigIcons"]   = @(sw.on);
+  SaveAll();
+  [self refreshState];
+  t18ApplyAllSoon();
+}
+
+- (void)closeTapped:(id)sender {
+  if (t18PanelWindow) t18PanelWindow.hidden = YES;
+}
+
+@end
+
+#pragma mark - Хук иконок
 
 %hook SBIconImageView
 - (void)layoutSubviews {
-    %orig;
+  %orig;
+  @try {
+    if (gFixingFrame) return;
+    gFixingFrame = 1;
     @try {
-        if (gFixingFrame) return;
-        UIView *selfView = (UIView *)self;
-        UIImage *orig = t18GetImage(selfView);
-
-        // окраска и восстановление исходной картинки
-        if (gEnabled && gStyle != 0 && orig) {
-            UIImage *r = t18Render(orig);
-            if (r && r.CGImage && selfView.layer) {
-                selfView.layer.contents = (__bridge id)r.CGImage;
-                selfView.layer.contentsScale = r.scale > 0 ? r.scale : 1.0;
-            }
-        } else if (orig && selfView.layer) {
-            selfView.layer.contents = (__bridge id)orig.CGImage;
-        }
-
-        // размер иконок при скрытых подписях — строго квадрат, без растяжения
-        if (gEnabled && gHideLabels && gBigIcons) {
-            NSValue *stored = objc_getAssociatedObject(self, kOrigFrameKey);
-            if (!stored) {
-                objc_setAssociatedObject(self, kOrigFrameKey,
-                                         [NSValue valueWithCGRect:selfView.frame],
-                                         OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            }
-            CGRect f = selfView.frame;
-            CGFloat side = MIN(f.size.width, f.size.height) * 1.10;
-            if (side > 0) {
-                CGRect nf = CGRectMake(f.origin.x - (side - f.size.width) / 2.0,
-                                       f.origin.y - (side - f.size.height) / 2.0,
-                                       side, side);
-                gFixingFrame = YES;
-                [UIView performWithoutAnimation:^{ selfView.frame = nf; }];
-                gFixingFrame = NO;
-            }
-        } else {
-            // вернуть исходный размер немедленно
-            NSValue *stored = objc_getAssociatedObject(self, kOrigFrameKey);
-            if (stored) {
-                CGRect f = [stored CGRectValue];
-                gFixingFrame = YES;
-                [UIView performWithoutAnimation:^{ selfView.frame = f; }];
-                gFixingFrame = NO;
-                objc_setAssociatedObject(self, kOrigFrameKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            }
-        }
-    } @catch (NSException *e) { }
+      t18ApplyOverlay(self);
+      t18AdjustFrame(self);
+      t18ApplyLabelsAround(self);
+    } @catch (NSException *inner) {}
+    gFixingFrame = 0;
+  } @catch (NSException *outer) {
+    gFixingFrame = 0;
+  }
 }
 %end
 
+#pragma mark - Конструктор
+
 %ctor {
-    @autoreleasepool {
-        gCache = [NSMutableDictionary new];
-        t18LoadSettings();
-        t18InstallLabelHook();
-        notify_register_dispatch(kNotify.UTF8String, &gNotifyToken,
-                                 dispatch_get_main_queue(), ^(int token) {
-            t18LoadSettings();
-            t18Refresh();
-            t18RefreshDelayed();
-        });
-    }
+  t18ReloadPrefs();
+  gLastPrefsDesc = T18_RETAIN([t18Prefs() description]);
+  notify_register_dispatch(kT18NotifyName.UTF8String, &gNotifyToken, dispatch_get_main_queue(), ^{
+    t18ReloadPrefs();
+    [[T18PanelController shared] refreshState];
+    t18ApplyAllSoon();
+  });
+  %init;
+  t18PollTimer = T18_RETAIN([NSTimer timerWithTimeInterval:1.5
+                                                  repeats:YES
+                                                    block:^(NSTimer *t) { t18PollTick(t); }]);
+  if (t18PollTimer) {
+    [[NSRunLoop mainRunLoop] addTimer:t18PollTimer forMode:NSRunLoopCommonModes];
+  }
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    t18InstallLabelHook();
+  });
+  dispatch_async(dispatch_get_main_queue(), ^{
+    [[T18PanelController shared] installFloat];
+  });
 }
