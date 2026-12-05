@@ -297,7 +297,7 @@ static void t18BigIconFrame(id view) {
 
     if (!gPrefs.enabled || !gPrefs.bigIcons) {
         if (origV) {
-            CGRect r0 = origV.rectValue;
+            CGRect r0 = origV.CGRectValue;
             if (!CGRectEqualToRect(r0, v.frame)) {
                 gFixingFrame = YES;
                 [UIView performWithoutAnimation:^{ v.frame = r0; }];
@@ -313,7 +313,7 @@ static void t18BigIconFrame(id view) {
         origV = [NSValue valueWithCGRect:f];
         objc_setAssociatedObject(view, kOrigFrameKey, origV, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
-    CGRect r0 = origV.rectValue;
+    CGRect r0 = origV.CGRectValue;
     CGFloat baseSide = MIN(r0.size.width, r0.size.height);
     if (baseSide <= 0) return;
 
@@ -362,8 +362,8 @@ static void t18HideLabelsNear(id iconView) {
         NSString *cls = NSStringFromClass(sib.class);
         if (!cls || ![cls containsString:@"Label"]) continue;
         CGRect sr = sib.frame;
-        BOOL below = sr.midY >= ir.midY;
-        BOOL overX = (sr.midX >= ir.minX - 40 && sr.midX <= ir.maxX + 40);
+        BOOL below = CGRectGetMidY(sr) >= CGRectGetMidY(ir);
+        BOOL overX = (CGRectGetMidX(sr) >= CGRectGetMinX(ir) - 40 && CGRectGetMidX(sr) <= CGRectGetMaxX(ir) + 40);
         if (below && overX) t18HideLabelView(sib, hide);
     }
 }
