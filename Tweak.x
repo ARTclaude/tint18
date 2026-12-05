@@ -1,6 +1,6 @@
-// Tint18 — Tweak.x (v1.0)
-// Тонировка иконок (тёмные / светлые / цветные), плавающая кнопка «T» с панелью,
-// скрытие подписей под иконками и крупные иконки (не больше +10%, строго квадрат).
+// Tint18 — Tweak.x (v1.1 — рабочая основа)
+// Тонировка иконок (тёмные / светлые / цветные) и плавающая кнопка «T» с панелью.
+// Без скрытия подписей и без изменения размеров иконок.
 // Rootless, iOS 15.
 
 #import <Foundation/Foundation.h>
@@ -14,20 +14,15 @@
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 
-extern void MSHookMessageEx(Class cls, SEL sel, IMP hook, IMP *old);
-
 static NSString * const kT18NotifyName = @"com.tint18.prefs/changed";
 
-static int  gNotifyToken = -1;
+static int  gNotifyToken  = -1;
 static int  gPrefsVersion = 1;
-static BOOL gFixingFrame = NO;
 
 typedef struct {
     BOOL      enabled;
     NSString *iconStyle;   // none | dark | light | color
     NSString *tintColor;   // #RRGGBB
-    BOOL      hideLabels;
-    BOOL      bigIcons;
 } T18Prefs;
 
 static T18Prefs gPrefs;
@@ -35,8 +30,6 @@ static T18Prefs gPrefs;
 static void *kOrigImageKey  = &kOrigImageKey;
 static void *kProcImageKey  = &kProcImageKey;
 static void *kAppliedVerKey = &kAppliedVerKey;
-static void *kOrigFrameKey  = &kOrigFrameKey;
-static void *kWasHiddenKey  = &kWasHiddenKey;
 
 // ---------- Пути и настройки ----------
 
@@ -51,30 +44,24 @@ static void t18LoadPrefs(void) {
     gPrefs.enabled    = YES;
     gPrefs.iconStyle  = @"none";
     gPrefs.tintColor  = @"#FF5500";
-    gPrefs.hideLabels = NO;
-    gPrefs.bigIcons   = NO;
 
     for (NSString *path in t18PrefPaths()) {
         NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:path];
         if (!d) continue;
-        gPrefs.enabled    = [d[@"enabled"] boolValue];
+        gPrefs.enabled = [d[@"enabled"] boolValue];
         id style = d[@"iconStyle"];
         if ([style isKindOfClass:[NSString class]]) gPrefs.iconStyle = style;
         id tint = d[@"tintColor"];
         if ([tint isKindOfClass:[NSString class]]) gPrefs.tintColor = tint;
-        gPrefs.hideLabels = [d[@"hideLabels"] boolValue];
-        gPrefs.bigIcons   = [d[@"bigIcons"] boolValue];
         break;
     }
 }
 
 static void t18SaveAll(void) {
     NSDictionary *d = @{
-        @"enabled"    : @(gPrefs.enabled),
-        @"iconStyle"  : (gPrefs.iconStyle ?: @"none"),
-        @"tintColor"  : (gPrefs.tintColor ?: @"#FF5500"),
-        @"hideLabels" : @(gPrefs.hideLabels),
-        @"bigIcons"   : @(gPrefs.bigIcons)
+        @"enabled"   : @(gPrefs.enabled),
+        @"iconStyle" : (gPrefs.iconStyle ?: @"none"),
+        @"tintColor" : (gPrefs.tintColor ?: @"#FF5500")
     };
     for (NSString *path in t18PrefPaths()) {
         if ([d writeToFile:path atomically:YES]) break;
@@ -290,90 +277,9 @@ static void t18TintIcon(id view) {
     if (proc) t18SetImage(view, proc);
 }
 
-static void t18BigIconFrame(id view) {
-    UIView *v = view;
-    if (!v) return;
-    NSValue *origV = objc_getAssociatedObject(view, kOrigFrameKey);
-
-    if (!gPrefs.enabled || !gPrefs.bigIcons) {
-        if (origV) {
-            CGRect r0 = origV.CGRectValue;
-            if (!CGRectEqualToRect(r0, v.frame)) {
-                gFixingFrame = YES;
-                [UIView performWithoutAnimation:^{ v.frame = r0; }];
-                gFixingFrame = NO;
-            }
-            objc_setAssociatedObject(view, kOrigFrameKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        }
-        return;
-    }
-
-    CGRect f = v.frame;
-    if (!origV) {
-        origV = [NSValue valueWithCGRect:f];
-        objc_setAssociatedObject(view, kOrigFrameKey, origV, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
-    CGRect r0 = origV.CGRectValue;
-    CGFloat baseSide = MIN(r0.size.width, r0.size.height);
-    if (baseSide <= 0) return;
-
-    CGFloat side = MAX(f.size.width, f.size.height);
-    CGFloat target = baseSide * 1.10;
-    if (fabs(side - target) < 0.5 && fabs(f.size.width - f.size.height) < 0.5) return;
-
-    CGFloat newSide = target;
-    CGRect nf = f;
-    nf.size = CGSizeMake(newSide, newSide);
-    nf.origin.x -= (newSide - f.size.width)  / 2.0;
-    nf.origin.y -= (newSide - f.size.height) / 2.0;
-
-    gFixingFrame = YES;
-    [UIView performWithoutAnimation:^{ v.frame = nf; }];
-    gFixingFrame = NO;
-}
-
-static void t18HideLabelView(id label, BOOL hide) {
-    UIView *l = label;
-    if (!l) return;
-    NSNumber *flag = objc_getAssociatedObject(label, kWasHiddenKey);
-
-    if (hide) {
-        if (l.alpha > 0.01) {
-            [l setAlpha:0.0];
-            objc_setAssociatedObject(label, kWasHiddenKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        }
-    } else {
-        if (flag.boolValue) {
-            [l setAlpha:1.0];
-            objc_setAssociatedObject(label, kWasHiddenKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        }
-    }
-}
-
-static void t18HideLabelsNear(id iconView) {
-    UIView *icon = iconView;
-    if (!icon) return;
-    UIView *parent = icon.superview;
-    if (!parent) return;
-    BOOL hide = gPrefs.enabled && gPrefs.hideLabels;
-    CGRect ir = icon.frame;
-    for (UIView *sib in [parent.subviews copy]) {
-        if (sib == icon) continue;
-        NSString *cls = NSStringFromClass(sib.class);
-        if (!cls || ![cls containsString:@"Label"]) continue;
-        CGRect sr = sib.frame;
-        BOOL below = CGRectGetMidY(sr) >= CGRectGetMidY(ir);
-        BOOL overX = (CGRectGetMidX(sr) >= CGRectGetMinX(ir) - 40 && CGRectGetMidX(sr) <= CGRectGetMaxX(ir) + 40);
-        if (below && overX) t18HideLabelView(sib, hide);
-    }
-}
-
-static void t18IconLayout(id view) {
-    if (gFixingFrame) return;
+static void t18ApplyToIcon(id view) {
     @try {
         t18TintIcon(view);
-        t18BigIconFrame(view);
-        t18HideLabelsNear(view);
     } @catch (NSException *e) { }
 }
 
@@ -384,12 +290,7 @@ static void t18ApplyInView(UIView *view) {
     @try {
         Class iconCls = NSClassFromString(@"SBIconImageView");
         if (iconCls && [view isKindOfClass:iconCls]) {
-            t18IconLayout(view);
-        } else {
-            NSString *cls = NSStringFromClass(view.class);
-            if (cls && [cls containsString:@"SBIconLabel"]) {
-                t18HideLabelView(view, gPrefs.enabled && gPrefs.hideLabels);
-            }
+            t18ApplyToIcon(view);
         }
     } @catch (NSException *e) { }
     for (UIView *sub in [view.subviews copy]) t18ApplyInView(sub);
@@ -437,8 +338,6 @@ static void t18ApplyAllSoon(void) {
     UIButton           *_fab;
     UIView             *_panel;
     UISwitch           *_swEnabled;
-    UISwitch           *_swLabels;
-    UISwitch           *_swBig;
     UISegmentedControl *_segStyle;
     NSMutableArray     *_colorButtons;
 }
@@ -459,7 +358,7 @@ static void t18ApplyAllSoon(void) {
         }
         if (!scene) return;
 
-        CGFloat panelW = 240, panelH = 348;
+        CGFloat panelW = 240, panelH = 240;
         CGRect screen = scene.screen.bounds;
         CGFloat y = (screen.size.height - panelH) / 2.0;
         _window = [[UIWindow alloc] initWithFrame:CGRectMake(0, y, panelW, panelH)];
@@ -516,22 +415,6 @@ static void t18ApplyAllSoon(void) {
         UILabel *l1 = [[UILabel alloc] initWithFrame:CGRectMake(12, rowY + 4, w - 74, 22)];
         l1.text = @"Включено"; l1.textColor = UIColor.whiteColor; l1.font = [UIFont systemFontOfSize:13];
         [panel addSubview:l1];
-        rowY += 40;
-
-        _swLabels = [[UISwitch alloc] initWithFrame:CGRectMake(w - 56, rowY, 51, 31)];
-        [_swLabels addTarget:self action:@selector(toggleLabels:) forControlEvents:UIControlEventValueChanged];
-        [panel addSubview:_swLabels];
-        UILabel *l2 = [[UILabel alloc] initWithFrame:CGRectMake(12, rowY + 4, w - 74, 22)];
-        l2.text = @"Без подписей"; l2.textColor = UIColor.whiteColor; l2.font = [UIFont systemFontOfSize:13];
-        [panel addSubview:l2];
-        rowY += 40;
-
-        _swBig = [[UISwitch alloc] initWithFrame:CGRectMake(w - 56, rowY, 51, 31)];
-        [_swBig addTarget:self action:@selector(toggleBig:) forControlEvents:UIControlEventValueChanged];
-        [panel addSubview:_swBig];
-        UILabel *l3 = [[UILabel alloc] initWithFrame:CGRectMake(12, rowY + 4, w - 74, 22)];
-        l3.text = @"Крупные иконки"; l3.textColor = UIColor.whiteColor; l3.font = [UIFont systemFontOfSize:13];
-        [panel addSubview:l3];
         rowY += 44;
 
         _segStyle = [[UISegmentedControl alloc] initWithItems:t18StyleTitles()];
@@ -572,8 +455,6 @@ static void t18ApplyAllSoon(void) {
 - (void)refreshState {
     if (!_swEnabled) return;
     [_swEnabled setOn:gPrefs.enabled animated:NO];
-    [_swLabels setOn:gPrefs.hideLabels animated:NO];
-    [_swBig setOn:gPrefs.bigIcons animated:NO];
     NSUInteger idx = [t18StyleValues() indexOfObject:(gPrefs.iconStyle ?: @"none")];
     if (idx == NSNotFound) idx = 0;
     [_segStyle setSelectedSegmentIndex:idx];
@@ -601,8 +482,6 @@ static void t18ApplyAllSoon(void) {
 }
 
 - (void)toggleEnabled:(UISwitch *)sw { gPrefs.enabled = sw.on; [self applyAndSave]; }
-- (void)toggleLabels:(UISwitch *)sw { gPrefs.hideLabels = sw.on; [self applyAndSave]; }
-- (void)toggleBig:(UISwitch *)sw    { gPrefs.bigIcons = sw.on; [self applyAndSave]; }
 
 - (void)styleChanged:(UISegmentedControl *)seg {
     NSUInteger i = seg.selectedSegmentIndex;
@@ -618,36 +497,12 @@ static void t18ApplyAllSoon(void) {
 
 @end
 
-// ---------- Хук подписей (класс подбирается в рантайме) ----------
-
-static void (*t18_origLabelLayout)(id, SEL) = NULL;
-
-static void t18LabelHook(id self, SEL _cmd) {
-    if (t18_origLabelLayout) t18_origLabelLayout(self, _cmd);
-    @try {
-        t18HideLabelView(self, gPrefs.enabled && gPrefs.hideLabels);
-    } @catch (NSException *e) { }
-}
-
-static void t18InstallLabelHook(void) {
-    static BOOL installed = NO;
-    if (installed) return;
-    installed = YES;
-    for (NSString *n in @[@"SBIconLabelView", @"SBIconLabel"]) {
-        Class cls = NSClassFromString(n);
-        if (!cls) continue;
-        SEL sel = @selector(layoutSubviews);
-        if (![cls instancesRespondToSelector:sel]) continue;
-        MSHookMessageEx(cls, sel, (IMP)t18LabelHook, (IMP *)&t18_origLabelLayout);
-    }
-}
-
 // ---------- Logos ----------
 
 %hook SBIconImageView
 - (void)layoutSubviews {
     %orig;
-    t18IconLayout(self);
+    t18ApplyToIcon(self);
 }
 %end
 
@@ -664,7 +519,7 @@ static void t18InstallLabelHook(void) {
         });
         gNotifyToken = token;
 
-        // Панель и хук подписей — после того как интерфейс SpringBoard собран.
+        // Панель — после того как интерфейс SpringBoard собран.
         [[NSNotificationCenter defaultCenter]
             addObserverForName:UIApplicationDidFinishLaunchingNotification
             object:nil queue:nil
@@ -672,14 +527,12 @@ static void t18InstallLabelHook(void) {
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
                                dispatch_get_main_queue(), ^{
                     [[T18PanelController shared] installIfNeeded];
-                    t18InstallLabelHook();
                 });
             }];
 
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             [[T18PanelController shared] installIfNeeded];
-            t18InstallLabelHook();
         });
     }
 }
