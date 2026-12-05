@@ -1,16 +1,12 @@
-// Tint18 v0.5.1 — стили иконок в духе iOS 18: светлые / тёмные / тонированные
+// Tint18 v0.6 — стили иконок в духе iOS 18: светлые / тёмные / тонированные
 // Панель на рабочем столе + страница в Настройках. iOS 15.x, rootless (ElleKit)
 
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <notify.h>
 
-// Объявление функции из libsubstrate: иначе компилятор считает её необъявленной
 extern void MSHookMessageEx(Class cls, SEL sel, IMP hook, IMP *old);
-
-#import <CoreFoundation/CoreFoundation.h>
-
-extern CFNotificationCenterRef CFNotificationCenterGetDarwinCenter(void);
 
 @interface SBIconImageView : UIView
 @property (nonatomic, retain) UIImageView *t18Overlay;
@@ -20,10 +16,7 @@ extern CFNotificationCenterRef CFNotificationCenterGetDarwinCenter(void);
 - (void)t18Reapply;
 @end
 
-@interface SBIconLabelView : UIView
-@end
-
-@interface SpringBoard : UIApplication
+@interface SpringBoard : UIViewController
 - (void)applicationDidFinishLaunching:(id)app;
 @end
 
@@ -40,7 +33,11 @@ static NSHashTable *gImageViews = nil;
 static NSMutableDictionary *gImgCache = nil;
 static NSInteger gCacheStamp = -1;
 
-static CGFloat gIconW = 0.0f, gIconH = 0.0f; // нормальный размер иконки
+static CGFloat gIconW = 0.0f, gIconH = 0.0f;
+static BOOL gFixingFrame = NO;
+
+static Class gLabelClass = nil;
+static void (*t18_origLabelLayout)(id, SEL);
 
 static NSString *const kColorHexes[] = {
     @"4FA3FF", @"3D7BFF", @"A56BFF", @"FF6FAE", @"FF5A52",
@@ -87,7 +84,7 @@ static void SaveAll(void) {
     CFPreferencesSetAppValue(CFSTR("tint"), (__bridge CFStringRef)hex, (__bridge CFStringRef)kDomain);
     CFPreferencesAppSynchronize((__bridge CFStringRef)kDomain);
     gStamp++;
-    CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinCenter(), (__bridge CFStringRef)kNotify, NULL, NULL, TRUE);
+    notify_post(kNotify.UTF8String);
 }
 
 // ---------- Рендер иконок ----------
@@ -187,9 +184,11 @@ static UIImage *Stylize(UIImage *src) {
     }
 
     CGContextRef outCtx = CGBitmapContextCreate(px, w, h, 8, bpr, cs, info);
+    if (!outCtx) { CGColorSpaceRelease(cs); free(px); return nil; }
     CGImageRef out = CGBitmapContextCreateImage(outCtx);
     CGContextRelease(outCtx);
     CGColorSpaceRelease(cs);
+    if (!out) { free(px); return nil; }
     UIImage *result = [UIImage imageWithCGImage:out scale:src.scale orientation:UIImageOrientationUp];
     CGImageRelease(out);
     free(px);
@@ -207,6 +206,14 @@ static UIImage *StylizeCached(UIImage *src) {
     UIImage *made = Stylize(src);
     if (made && gImgCache.count < 300) gImgCache[key] = made;
     return made;
+}
+
+// ---------- Хук подписей (ручной, без статической линковки приватного класса) ----------
+
+static void t18_labelLayout(id self, SEL _cmd) {
+    t18_origLabelLayout(self, _cmd);
+    CGFloat want = gHideLabels ? 0.0f : 1.0f;
+    if ([(UIView *)self alpha] != want) [(UIView *)self setAlpha:want];
 }
 
 // ---------- Панель управления ----------
@@ -360,7 +367,7 @@ static UIView *gPanel = nil;
         UIButton *b = (UIButton *)[gPanel viewWithTag:200 + j];
         float r, g, bl;
         ParseHex(kColorHexes[j], &r, &g, &bl);
-        BOOL sel = fabs(r - gTintR) < 0.02f && fabs(g - gTintG) < 0.02f && fabs(bl - gTintB) < 0.02f;
+        BOOL sel = fabs(r - gTintR) < 0.02 && fabs(g - gTintG) < 0.02 && fabs(bl - gTintB) < 0.02;
         b.layer.borderColor = sel ? [UIColor whiteColor].CGColor : [UIColor clearColor].CGColor;
     }
     UIButton *lab = (UIButton *)[gPanel viewWithTag:900];
@@ -397,13 +404,11 @@ static UIView *gPanel = nil;
     UIWindow *w = [self mainWindow];
     if (!w) return;
     CGFloat want = gHideLabels ? 0.0f : 1.0f;
-    static Class labelClass = nil;
-    if (!labelClass) labelClass = NSClassFromString(@"SBIconLabelView");
     NSMutableArray *stack = [NSMutableArray arrayWithObject:w];
     while (stack.count) {
         UIView *v = stack.lastObject;
         [stack removeLastObject];
-        if (labelClass && [v isKindOfClass:labelClass]) v.alpha = want;
+        if (gLabelClass && [v isKindOfClass:gLabelClass]) v.alpha = want;
         for (UIView *s in v.subviews) [stack addObject:s];
     }
     if (gImageViews) {
@@ -440,12 +445,14 @@ static UIView *gPanel = nil;
             gIconH = self.bounds.size.height;
         }
     } else if (gIconW > 0.0f && gIconH > 0.0f) {
-        if (fabs(self.bounds.size.width - gIconW) > 0.5f ||
-            fabs(self.bounds.size.height - gIconH) > 0.5f) {
+        if (fabs(self.bounds.size.width - gIconW) > 0.5 ||
+            fabs(self.bounds.size.height - gIconH) > 0.5) {
+            gFixingFrame = YES;
             CGRect f = self.frame;
             f.size.width = gIconW;
             f.size.height = gIconH;
             self.frame = f;
+            gFixingFrame = NO;
         }
     }
 
@@ -483,21 +490,16 @@ static UIView *gPanel = nil;
 
 %end
 
-%hook SBIconLabelView
-
-- (void)layoutSubviews {
-    %orig;
-    CGFloat want = gHideLabels ? 0.0f : 1.0f;
-    if (self.alpha != want) self.alpha = want;
-}
-
-%end
-
 %hook SpringBoard
 
 - (void)applicationDidFinishLaunching:(id)app {
     %orig;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        // хук подписей ставим только когда SpringBoard полностью запущен
+        gLabelClass = NSClassFromString(@"SBIconLabelView");
+        if (gLabelClass) {
+            MSHookMessageEx(gLabelClass, @selector(layoutSubviews), (IMP)t18_labelLayout, (IMP *)&t18_origLabelLayout);
+        }
         [T18UI install];
     });
 }
@@ -506,16 +508,13 @@ static UIView *gPanel = nil;
 
 // ---------- Реакция на изменения ----------
 
-static void NotifCB(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef userInfo) {
-    dispatch_async(dispatch_get_main_queue(), ^{
+static int gNotifyToken = 0;
+
+%ctor {
+    LoadPrefs();
+    notify_register_dispatch(kNotify.UTF8String, &gNotifyToken, dispatch_get_main_queue(), ^(int token) {
         LoadPrefs();
         gStamp++;
         [T18UI applyAll];
     });
-}
-
-%ctor {
-    LoadPrefs();
-    CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinCenter(), NULL, NotifCB,
-                                    (__bridge CFStringRef)kNotify, NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
 }
