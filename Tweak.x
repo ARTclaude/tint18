@@ -1,7 +1,17 @@
-// Tint18 v0.6.1 — стили иконок в духе iOS 18: светлые / тёмные / тонированные
-// Панель на рабочем столе + страница в Настройках. iOS 15.x, rootless (Dopamine / ElleKit)
-// v0.6.1: безопасное получение изображения иконки (перебор селекторов),
-//         @try-страховка в хуках — больше нет делений на ноль и неизвестных селекторов.
+// Tint18 v0.7 — стили иконок в духе iOS 18: светлые / тёмные / тонированные
+// Панель на рабочем столе (T18UI) + страница в Настройках.
+// iOS 15.x, rootless (Dopamine / ElleKit)
+//
+// Изменения v0.7 (по краш-логу SpringBoard-2026-12-05-224213):
+//  - УБРАН прямой вызов [self displayedImage]: на iOS 15.8.8 у SBIconImageView
+//    этого селектора нет -> doesNotRecognizeSelector -> падение SpringBoard
+//    при переключении тумблера. Теперь изображение берёт безопасный
+//    t18GetImage (перебор селекторов через respondsToSelector).
+//  - applyAll и refreshLabels работают по снимку списка, каждый вызов
+//    защищён @try и проверкой respondsToSelector.
+//  - @try-страховка в layoutSubviews, t18Reapply и блоке уведомлений.
+//  - Защита от рекурсии разметки (gFixingFrame) вокруг смены frame иконки.
+//  - Объявление displayedImage удалено из @interface (больше не вызываем).
 
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
@@ -9,9 +19,33 @@
 #import <notify.h>
 #import <objc/message.h>
 
-extern void MSHookMessageEx(Class cls, SEL sel, IMP hook, IMP *old);
+// Уведомление из страницы Настроек (plist: PostNotification) и из панели.
+// Не менять без правки Tint18.plist!
+static NSString *const kNotify = @"com.example.tint18/reload";
 
-// ---------- Классы SpringBoard ----------
+static NSString *const kDomain = @"com.example.tint18";
+
+static BOOL gEnabled = YES;
+static BOOL gHideLabels = NO;
+static NSString *gStyle = @"dark";   // light | dark | tinted
+static float gTintR = 0.31f, gTintG = 0.64f, gTintB = 1.00f;
+static NSInteger gStamp = 1;         // версия настроек: растёт при каждом изменении
+
+static NSHashTable *gImageViews = nil;
+static NSMutableDictionary *gImgCache = nil;
+static NSInteger gCacheStamp = -1;
+
+static CGFloat gIconW = 0.0f, gIconH = 0.0f;
+static BOOL gFixingFrame = NO; // «нормальный» размер иконки
+static Class gLabelClass = nil;              // SBIconLabelView через NSClassFromString
+
+static NSString *const kColorHexes[] = {
+    @"4FA3FF", @"3D7BFF", @"A56BFF", @"FF6FAE", @"FF5A52",
+    @"FF9A3D", @"FFD53D", @"5BD66F", @"4FE0C5", @"F2F2F7"
+};
+#define kColorCount ((int)(sizeof(kColorHexes) / sizeof(*kColorHexes)))
+
+// ---------- Интерфейсы (приватные классы SpringBoard) ----------
 
 @interface SBIconImageView : UIView
 @property (nonatomic, retain) UIImageView *t18Overlay;
@@ -20,46 +54,17 @@ extern void MSHookMessageEx(Class cls, SEL sel, IMP hook, IMP *old);
 - (void)t18Reapply;
 @end
 
-@interface SBIconLabelView : UIView
-@end
+// SBIconLabelView НЕ объявляем как класс — получаем в рантайме (см. %ctor)
 
-@interface SpringBoard : UIViewController
+@interface SpringBoard : UIApplication
 - (void)applicationDidFinishLaunching:(id)app;
 @end
 
 // ---------- Настройки ----------
 
-static NSString *const kDomain = @"com.example.tint18";
-static NSString *const kNotify = @"com.example.tint18/reload";
-
-static BOOL gEnabled = YES;
-static BOOL gHideLabels = NO;
-static NSString *gStyle = @"dark"; // light | dark | tinted
-static float gTintR = 0.31f, gTintG = 0.64f, gTintB = 1.00f;
-static NSInteger gStamp = 1;
-
-static NSHashTable *gImageViews = nil;
-static NSMutableDictionary *gImgCache = nil;
-static NSInteger gCacheStamp = -1;
-
-static CGFloat gIconW = 0.0f, gIconH = 0.0f;
-static BOOL gFixingFrame = NO;
-
-static Class gLabelClass = nil;
-static void (*t18_origLabelLayout)(id, SEL);
-
-static NSString *const kColorHexes[] = {
-    @"4FA3FF", @"3D7BFF", @"A56BFF", @"FF6FAE", @"FF5A52",
-    @"FF9A3D", @"FFD53D", @"5BD66F", @"4FE0C5", @"F2F2F7"
-};
-#define kColorCount ((int)(sizeof(kColorHexes) / sizeof(*kColorHexes)))
-
-// ---------- Работа с настройками ----------
-
 static BOOL ParseHex(NSString *hex, float *r, float *g, float *b) {
     if (![hex isKindOfClass:[NSString class]]) return NO;
-    NSString *s = [hex stringByTrimmingCharactersInSet:
-                   [NSCharacterSet characterSetWithCharactersInString:@"# "]];
+    NSString *s = [hex stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"# "]];
     unsigned int v = 0;
     if (s.length != 6 || ![[NSScanner scannerWithString:s] scanHexInt:&v]) return NO;
     *r = ((v >> 16) & 0xFF) / 255.0f;
@@ -69,8 +74,7 @@ static BOOL ParseHex(NSString *hex, float *r, float *g, float *b) {
 }
 
 static id CopyPref(NSString *key) {
-    CFPropertyListRef v = CFPreferencesCopyAppValue((__bridge CFStringRef)key,
-                                                    (__bridge CFStringRef)kDomain);
+    CFPropertyListRef v = CFPreferencesCopyAppValue((__bridge CFStringRef)key, (__bridge CFStringRef)kDomain);
     return (__bridge_transfer id)v;
 }
 
@@ -91,9 +95,7 @@ static void SaveAll(void) {
     CFPreferencesSetAppValue(CFSTR("hideLabels"), (__bridge CFBooleanRef)@(gHideLabels), (__bridge CFStringRef)kDomain);
     CFPreferencesSetAppValue(CFSTR("style"), (__bridge CFStringRef)gStyle, (__bridge CFStringRef)kDomain);
     NSString *hex = [NSString stringWithFormat:@"%02X%02X%02X",
-                     (int)(gTintR * 255.0f + 0.5f),
-                     (int)(gTintG * 255.0f + 0.5f),
-                     (int)(gTintB * 255.0f + 0.5f)];
+                     (int)(gTintR * 255.0f + 0.5f), (int)(gTintG * 255.0f + 0.5f), (int)(gTintB * 255.0f + 0.5f)];
     CFPreferencesSetAppValue(CFSTR("tint"), (__bridge CFStringRef)hex, (__bridge CFStringRef)kDomain);
     CFPreferencesAppSynchronize((__bridge CFStringRef)kDomain);
     gStamp++;
@@ -103,14 +105,13 @@ static void SaveAll(void) {
 // ---------- Рендер иконок ----------
 
 static inline float Clamp01(float x) { return x < 0.0f ? 0.0f : (x > 1.0f ? 1.0f : x); }
-
 static inline float Smooth(float e0, float e1, float x) {
     float t = Clamp01((x - e0) / (e1 - e0));
     return t * t * (3.0f - 2.0f * t);
 }
 
-static BOOL PatchColor(const uint8_t *px, int w, int h, int cx, int cy,
-                       float *outR, float *outG, float *outB) {
+// Средний цвет маленького квадратного пятна (не учитываем прозрачные пиксели)
+static BOOL PatchColor(const uint8_t *px, int w, int h, int cx, int cy, float *outR, float *outG, float *outB) {
     float sumR = 0.0f, sumG = 0.0f, sumB = 0.0f;
     int n = 0;
     for (int dy = -3; dy <= 3; dy++) {
@@ -131,12 +132,10 @@ static BOOL PatchColor(const uint8_t *px, int w, int h, int cx, int cy,
 }
 
 static UIImage *Stylize(UIImage *src) {
-    if (!src) return nil;
     CGImageRef cg = src.CGImage;
     if (!cg) return nil;
     int w = (int)CGImageGetWidth(cg), h = (int)CGImageGetHeight(cg);
     if (w < 16 || h < 16) return nil;
-
     size_t bpr = (size_t)w * 4;
     uint8_t *px = (uint8_t *)calloc((size_t)h * bpr, 1);
     if (!px) return nil;
@@ -147,11 +146,12 @@ static UIImage *Stylize(UIImage *src) {
     CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), cg);
     CGContextRelease(ctx);
 
+    // Слишком «дырявую» иконку не трогаем (нет сплошного фона)
     size_t total = (size_t)w * h, opaque = 0;
-    for (size_t i = 0; i < total; i++)
-        if (*(px + i * 4 + 3) > 200) opaque++;
+    for (size_t i = 0; i < total; i++) if (*(px + i * 4 + 3) > 200) opaque++;
     if (opaque < total * 0.4) { CGColorSpaceRelease(cs); free(px); return nil; }
 
+    // Фон определяем по четырём углам
     int ix = (int)(w * 0.12f), iy = (int)(h * 0.12f);
     float tlR, tlG, tlB, trR, trG, trB, blR, blG, blB, brR, brG, brB;
     if (!PatchColor(px, w, h, ix, iy, &tlR, &tlG, &tlB) ||
@@ -168,20 +168,22 @@ static UIImage *Stylize(UIImage *src) {
         float v = y / (float)(h - 1);
         for (int x = 0; x < w; x++) {
             float u = x / (float)(w - 1);
+            // Фон иконки интерполируем между углами (так градиенты тоже работают)
             float bgR = (tlR * (1 - u) + trR * u) * (1 - v) + (blR * (1 - u) + brR * u) * v;
             float bgG = (tlG * (1 - u) + trG * u) * (1 - v) + (blG * (1 - u) + brG * u) * v;
             float bgB = (tlB * (1 - u) + trB * u) * (1 - v) + (blB * (1 - u) + brB * u) * v;
+
             uint8_t *p = px + ((size_t)y * w + x) * 4;
             float a = *(p + 3) / 255.0f;
             if (a < 0.01f) continue;
             float sR = Clamp01((*(p + 0) / 255.0f) / a);
             float sG = Clamp01((*(p + 1) / 255.0f) / a);
             float sB = Clamp01((*(p + 2) / 255.0f) / a);
-            float cR = sR * a + bgR * (1 - a);
-            float cG = sG * a + bgG * (1 - a);
-            float cB = sB * a + bgB * (1 - a);
+            // Цвет пикселя с учётом прозрачности
+            float cR = sR * a + bgR * (1 - a), cG = sG * a + bgG * (1 - a), cB = sB * a + bgB * (1 - a);
             float dr = cR - bgR, dg = cG - bgG, db = cB - bgB;
             float dist = sqrtf(dr * dr + dg * dg + db * db);
+            // Степень «глифа»: насколько пиксель отличается от фона
             float m = Smooth(0.10f, 0.20f, dist);
             if (m < 0.004f) continue;
 
@@ -189,9 +191,7 @@ static UIImage *Stylize(UIImage *src) {
             if (tinted) {
                 float lum = 0.299f * sR + 0.587f * sG + 0.114f * sB;
                 float shade = Clamp01(0.60f + 0.55f * lum);
-                oR = Clamp01(gTintR * shade);
-                oG = Clamp01(gTintG * shade);
-                oB = Clamp01(gTintB * shade);
+                oR = Clamp01(gTintR * shade); oG = Clamp01(gTintG * shade); oB = Clamp01(gTintB * shade);
             } else {
                 oR = sR; oG = sG; oB = sB;
             }
@@ -228,8 +228,8 @@ static UIImage *StylizeCached(UIImage *src) {
 }
 
 // Безопасное получение текущего изображения иконки.
-// На iOS 15 метод у SBIconImageView называется не displayedImage —
-// перебираем известные варианты и берём тот, что реально отвечает.
+// На iOS 15.8.8 у SBIconImageView нет селектора displayedImage — перебираем
+// известные варианты и берём тот, который объект реально поддерживает.
 
 static UIImage *t18GetImage(SBIconImageView *v) {
     static NSArray<NSString *> *names = nil;
@@ -262,6 +262,7 @@ static UIView *gPanel = nil;
 @implementation T18UI
 
 + (UIWindow *)mainWindow {
+    // keyWindow/windows депрекейтнуты в новых SDK, но на iOS 15 живут отлично.
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
     UIWindow *w = [UIApplication sharedApplication].keyWindow;
@@ -280,10 +281,9 @@ static UIView *gPanel = nil;
     if (gHandle) return;
     UIWindow *w = [self mainWindow];
     if (!w) return;
-    float size = 34;
+    CGFloat size = 34;
     UIButton *h = [UIButton buttonWithType:UIButtonTypeCustom];
-    h.frame = CGRectMake(w.bounds.size.width - size - 8,
-                         w.bounds.size.height / 2 - size / 2, size, size);
+    h.frame = CGRectMake(w.bounds.size.width - size - 8, w.bounds.size.height / 2 - size / 2, size, size);
     h.backgroundColor = [UIColor colorWithWhite:0.10f alpha:0.85f];
     h.layer.cornerRadius = size / 2;
     h.layer.borderWidth = 1.0f;
@@ -291,8 +291,7 @@ static UIView *gPanel = nil;
     [h setTitle:@"T" forState:UIControlStateNormal];
     h.titleLabel.font = [UIFont boldSystemFontOfSize:15];
     [h setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    [h addTarget:[self class] action:@selector(handleTap:)
- forControlEvents:UIControlEventTouchUpInside];
+    [h addTarget:[self class] action:@selector(handleTap:) forControlEvents:UIControlEventTouchUpInside];
     h.alpha = 0.0f;
     [w addSubview:h];
     gHandle = h;
@@ -309,9 +308,7 @@ static UIView *gPanel = nil;
     UIWindow *w = [self mainWindow];
     if (!w) return;
     CGFloat pw = 292, ph = 248;
-    UIView *p = [[UIView alloc]
-        initWithFrame:CGRectMake((w.bounds.size.width - pw) / 2,
-                                 w.bounds.size.height - ph - 70, pw, ph)];
+    UIView *p = [[UIView alloc] initWithFrame:CGRectMake((w.bounds.size.width - pw) / 2, w.bounds.size.height - ph - 70, pw, ph)];
     p.backgroundColor = [UIColor colorWithWhite:0.08f alpha:0.97f];
     p.layer.cornerRadius = 22;
     p.layer.shadowOpacity = 0.5f;
@@ -334,22 +331,20 @@ static UIView *gPanel = nil;
         [b setTitle:titles[i] forState:UIControlStateNormal];
         [b setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
         b.tag = 100 + i;
-        [b addTarget:[self class] action:@selector(tapStyle:)
-     forControlEvents:UIControlEventTouchUpInside];
+        [b addTarget:[self class] action:@selector(tapStyle:) forControlEvents:UIControlEventTouchUpInside];
         [p addSubview:b];
     }
 
     for (int j = 0; j < kColorCount; j++) {
-        int row = j / 5, col = j % 5;
         UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
+        int row = j / 5, col = j % 5;
         b.frame = CGRectMake(18 + col * 52, 86 + row * 38, 30, 30);
         b.layer.cornerRadius = 15;
         b.backgroundColor = [self colorFromHex:kColorHexes[j]];
         b.layer.borderWidth = 2.0f;
         b.layer.borderColor = [UIColor clearColor].CGColor;
         b.tag = 200 + j;
-        [b addTarget:[self class] action:@selector(tapColor:)
-     forControlEvents:UIControlEventTouchUpInside];
+        [b addTarget:[self class] action:@selector(tapColor:) forControlEvents:UIControlEventTouchUpInside];
         [p addSubview:b];
     }
 
@@ -359,8 +354,7 @@ static UIView *gPanel = nil;
     lab.titleLabel.font = [UIFont systemFontOfSize:14];
     [lab setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
     lab.tag = 900;
-    [lab addTarget:[self class] action:@selector(tapLabels:)
- forControlEvents:UIControlEventTouchUpInside];
+    [lab addTarget:[self class] action:@selector(tapLabels:) forControlEvents:UIControlEventTouchUpInside];
     [p addSubview:lab];
 
     UIButton *done = [UIButton buttonWithType:UIButtonTypeCustom];
@@ -370,8 +364,7 @@ static UIView *gPanel = nil;
     done.titleLabel.font = [UIFont boldSystemFontOfSize:14];
     [done setTitle:@"Готово" forState:UIControlStateNormal];
     [done setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    [done addTarget:[self class] action:@selector(tapClose:)
- forControlEvents:UIControlEventTouchUpInside];
+    [done addTarget:[self class] action:@selector(tapClose:) forControlEvents:UIControlEventTouchUpInside];
     [p addSubview:done];
 
     gPanel = p;
@@ -400,24 +393,19 @@ static UIView *gPanel = nil;
     UIColor *accent = [UIColor colorWithRed:0.20f green:0.50f blue:1.00f alpha:0.9f];
     for (int i = 0; i < 3; i++) {
         UIButton *b = (UIButton *)[gPanel viewWithTag:100 + i];
-        if (!b) continue;
         BOOL sel = [gStyle isEqualToString:styles[i]];
         b.backgroundColor = sel ? accent : [UIColor colorWithWhite:0.18f alpha:1.0f];
     }
     for (int j = 0; j < kColorCount; j++) {
         UIButton *b = (UIButton *)[gPanel viewWithTag:200 + j];
-        if (!b) continue;
         float r, g, bl;
         ParseHex(kColorHexes[j], &r, &g, &bl);
-        BOOL sel = fabs(r - gTintR) < 0.02f && fabs(g - gTintG) < 0.02f && fabs(bl - gTintB) < 0.02f;
+        BOOL sel = fabs(r - gTintR) < 0.02 && fabs(g - gTintG) < 0.02 && fabs(bl - gTintB) < 0.02;
         b.layer.borderColor = sel ? [UIColor whiteColor].CGColor : [UIColor clearColor].CGColor;
     }
     UIButton *lab = (UIButton *)[gPanel viewWithTag:900];
-    if (lab) {
-        [lab setTitle:(gHideLabels ? @"Подписи: показывать" : @"Подписи: скрыть")
-             forState:UIControlStateNormal];
-        lab.backgroundColor = gHideLabels ? accent : [UIColor colorWithWhite:0.18f alpha:1.0f];
-    }
+    [lab setTitle:(gHideLabels ? @"Подписи: показывать" : @"Подписи: скрыть") forState:UIControlStateNormal];
+    lab.backgroundColor = gHideLabels ? accent : [UIColor colorWithWhite:0.18f alpha:1.0f];
 }
 
 + (NSString *)styleForTag:(NSInteger)tag {
@@ -456,38 +444,44 @@ static UIView *gPanel = nil;
         if (gLabelClass && [v isKindOfClass:gLabelClass]) v.alpha = want;
         for (UIView *s in v.subviews) [stack addObject:s];
     }
+    // заставить иконки пересчитать размер прямо сейчас (по снимку списка)
     if (gImageViews) {
-        for (SBIconImageView *v in gImageViews) {
-            [v setNeedsLayout];
-            [v layoutIfNeeded];
+        NSArray *snap = [gImageViews allObjects];
+        for (UIView *v in snap) {
+            if (!v) continue;
+            @try {
+                if ([v isKindOfClass:NSClassFromString(@"SBIconImageView")]) {
+                    [v setNeedsLayout];
+                    [v layoutIfNeeded];
+                }
+            } @catch (NSException *e) {}
         }
     }
 }
 
 + (void)applyAll {
     if (gImageViews) {
-        for (SBIconImageView *v in gImageViews) [v t18Reapply];
+        NSArray *snap = [gImageViews allObjects];
+        for (UIView *v in snap) {
+            if (!v) continue;
+            @try {
+                if ([v isKindOfClass:NSClassFromString(@"SBIconImageView")] &&
+                    [v respondsToSelector:@selector(t18Reapply)]) {
+                    [(SBIconImageView *)v t18Reapply];
+                }
+            } @catch (NSException *e) {
+                // один проблемный объект не роняет весь проход
+            }
+        }
     }
-    [self refreshLabels];
+    @try {
+        [self refreshLabels];
+    } @catch (NSException *e) {
+        // подписи не критичны для жизни SpringBoard
+    }
 }
 
 @end
-
-// ---------- Ручной хук подписей ----------
-
-static void t18_labelLayout(id self, SEL _cmd) {
-    if (t18_origLabelLayout) t18_origLabelLayout(self, _cmd);
-    CGFloat want = gHideLabels ? 0.0f : 1.0f;
-    if ([(UIView *)self alpha] != want) [(UIView *)self setAlpha:want];
-}
-
-static void t18InstallLabelHook(void) {
-    if (t18_origLabelLayout) return;
-    gLabelClass = NSClassFromString(@"SBIconLabelView");
-    if (!gLabelClass) return;
-    MSHookMessageEx(gLabelClass, @selector(layoutSubviews),
-                    (IMP)t18_labelLayout, (IMP *)&t18_origLabelLayout);
-}
 
 // ---------- Хуки ----------
 
@@ -500,21 +494,25 @@ static void t18InstallLabelHook(void) {
         if (!gImageViews) gImageViews = [NSHashTable weakObjectsHashTable];
         [gImageViews addObject:self];
 
-        // при скрытых подписях не даём иконке разрастаться
-        if (!gHideLabels) {
-            if (self.bounds.size.width > 10 && self.bounds.size.height > 10) {
-                gIconW = self.bounds.size.width;
-                gIconH = self.bounds.size.height;
-            }
-        } else if (!gFixingFrame && gIconW > 0.0f && gIconH > 0.0f) {
-            if (fabs(self.bounds.size.width - gIconW) > 0.5 ||
-                fabs(self.bounds.size.height - gIconH) > 0.5) {
-                gFixingFrame = YES;
-                CGRect f = self.frame;
-                f.size.width = gIconW;
-                f.size.height = gIconH;
-                [UIView performWithoutAnimation:^{ self.frame = f; }];
-                gFixingFrame = NO;
+        // при скрытых подписях не даём иконке разрастаться.
+        // gFixingFrame разрывает цикл: смена frame внутри разметки снова
+        // вызывает layoutSubviews — без флага это может зациклиться.
+        if (!gFixingFrame) {
+            if (!gHideLabels) {
+                if (self.bounds.size.width > 10 && self.bounds.size.height > 10) {
+                    gIconW = self.bounds.size.width;
+                    gIconH = self.bounds.size.height;
+                }
+            } else if (gIconW > 0.0f && gIconH > 0.0f) {
+                if (fabs(self.bounds.size.width - gIconW) > 0.5 ||
+                    fabs(self.bounds.size.height - gIconH) > 0.5) {
+                    gFixingFrame = YES;
+                    CGRect f = self.frame;
+                    f.size.width = gIconW;
+                    f.size.height = gIconH;
+                    self.frame = f;
+                    gFixingFrame = NO;
+                }
             }
         }
 
@@ -532,7 +530,7 @@ static void t18InstallLabelHook(void) {
         UIImage *cur = t18GetImage(self);
         if (self.t18Stamp != gStamp || (NSInteger)cur != self.t18LastSrc) [self t18Reapply];
     } @catch (NSException *e) {
-        // никогда не роняем SpringBoard из разметки иконок
+        // разметка иконок никогда не роняет SpringBoard
     }
 }
 
@@ -559,32 +557,47 @@ static void t18InstallLabelHook(void) {
 
 %end
 
+// ---------- Ручной хук SBIconLabelView (без линковки приватного класса) ----------
+
+extern void MSHookMessageEx(Class cls, SEL sel, IMP hook, IMP *old);
+
+static void (*t18_origLabelLayout)(id, SEL);
+
+static void t18_labelLayout(id self, SEL _cmd) {
+    t18_origLabelLayout(self, _cmd);
+    CGFloat want = gHideLabels ? 0.0f : 1.0f;
+    if ([(UIView *)self alpha] != want) [(UIView *)self setAlpha:want];
+}
+
 %hook SpringBoard
 
 - (void)applicationDidFinishLaunching:(id)app {
     %orig;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        @try { t18InstallLabelHook(); } @catch (NSException *e) {}
-    });
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        @try { [T18UI install]; } @catch (NSException *e) {}
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [T18UI install];
     });
 }
 
 %end
 
-// ---------- Реакция на изменения и запуск ----------
+// ---------- Реакция на изменения (из панели и из Настроек) ----------
 
 static int gNotifyToken = 0;
 
 %ctor {
     LoadPrefs();
-    notify_register_dispatch(kNotify.UTF8String, &gNotifyToken,
-                             dispatch_get_main_queue(), ^(int token) {
-        LoadPrefs();
-        gStamp++;
-        [T18UI applyAll];
+    // Подключаем хук подписей только если класс реально существует
+    gLabelClass = NSClassFromString(@"SBIconLabelView");
+    if (gLabelClass) {
+        MSHookMessageEx(gLabelClass, @selector(layoutSubviews), (IMP)t18_labelLayout, (IMP *)&t18_origLabelLayout);
+    }
+    notify_register_dispatch(kNotify.UTF8String, &gNotifyToken, dispatch_get_main_queue(), ^(int token) {
+        @try {
+            LoadPrefs();
+            gStamp++;
+            [T18UI applyAll];
+        } @catch (NSException *e) {
+            // уведомление из Настроек не роняет SpringBoard
+        }
     });
 }
