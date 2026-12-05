@@ -1,12 +1,16 @@
-// Tint18 v0.6 — стили иконок в духе iOS 18: светлые / тёмные / тонированные
+// Tint18 v0.5.1 — стили иконок в духе iOS 18: светлые / тёмные / тонированные
 // Панель на рабочем столе + страница в Настройках. iOS 15.x, rootless (ElleKit)
-// v0.6: защита от рекурсии layout при фиксации размера иконок,
-//       хук подписей ставится после запуска SpringBoard (не в %ctor)
 
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <CoreGraphics/CoreGraphics.h>
-#import <notify.h>
+
+// Объявление функции из libsubstrate: иначе компилятор считает её необъявленной
+extern void MSHookMessageEx(Class cls, SEL sel, IMP hook, IMP *old);
+
+#import <CoreFoundation/CoreFoundation.h>
+
+extern CFNotificationCenterRef CFNotificationCenterGetDarwinCenter(void);
 
 @interface SBIconImageView : UIView
 @property (nonatomic, retain) UIImageView *t18Overlay;
@@ -14,6 +18,9 @@
 @property (nonatomic, assign) NSInteger t18LastSrc;
 - (UIImage *)displayedImage;
 - (void)t18Reapply;
+@end
+
+@interface SBIconLabelView : UIView
 @end
 
 @interface SpringBoard : UIApplication
@@ -33,8 +40,7 @@ static NSHashTable *gImageViews = nil;
 static NSMutableDictionary *gImgCache = nil;
 static NSInteger gCacheStamp = -1;
 
-static CGFloat gIconW = 0.0f, gIconH = 0.0f; // «нормальный» размер иконки
-static BOOL gFixingFrame = NO;               // защита от рекурсии разметки
+static CGFloat gIconW = 0.0f, gIconH = 0.0f; // нормальный размер иконки
 
 static NSString *const kColorHexes[] = {
     @"4FA3FF", @"3D7BFF", @"A56BFF", @"FF6FAE", @"FF5A52",
@@ -81,7 +87,7 @@ static void SaveAll(void) {
     CFPreferencesSetAppValue(CFSTR("tint"), (__bridge CFStringRef)hex, (__bridge CFStringRef)kDomain);
     CFPreferencesAppSynchronize((__bridge CFStringRef)kDomain);
     gStamp++;
-    notify_post(kNotify.UTF8String);
+    CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinCenter(), (__bridge CFStringRef)kNotify, NULL, NULL, TRUE);
 }
 
 // ---------- Рендер иконок ----------
@@ -391,8 +397,9 @@ static UIView *gPanel = nil;
     UIWindow *w = [self mainWindow];
     if (!w) return;
     CGFloat want = gHideLabels ? 0.0f : 1.0f;
+    static Class labelClass = nil;
+    if (!labelClass) labelClass = NSClassFromString(@"SBIconLabelView");
     NSMutableArray *stack = [NSMutableArray arrayWithObject:w];
-    Class labelClass = NSClassFromString(@"SBIconLabelView");
     while (stack.count) {
         UIView *v = stack.lastObject;
         [stack removeLastObject];
@@ -416,32 +423,12 @@ static UIView *gPanel = nil;
 
 @end
 
-// ---------- Ручной хук подписей (без прямой линковки класса) ----------
-
-static Class gLabelClass = nil;
-static void (*t18_origLabelLayout)(id, SEL);
-
-static void t18_labelLayout(id self, SEL _cmd) {
-    t18_origLabelLayout(self, _cmd);
-    CGFloat want = gHideLabels ? 0.0f : 1.0f;
-    if ([(UIView *)self alpha] != want) [(UIView *)self setAlpha:want];
-}
-
-static void t18InstallLabelHook(void) {
-    if (gLabelClass) return; // уже установлено
-    gLabelClass = NSClassFromString(@"SBIconLabelView");
-    if (!gLabelClass) return;
-    IMP hook = (IMP)t18_labelLayout;
-    MSHookMessageEx(gLabelClass, @selector(layoutSubviews), hook, (IMP *)&t18_origLabelLayout);
-}
-
 // ---------- Хуки ----------
 
 %hook SBIconImageView
 
 - (void)layoutSubviews {
     %orig;
-    if (gFixingFrame) return; // защита от рекурсии разметки
     if (self.bounds.size.width < 20) return;
     if (!gImageViews) gImageViews = [NSHashTable weakObjectsHashTable];
     [gImageViews addObject:self];
@@ -458,9 +445,7 @@ static void t18InstallLabelHook(void) {
             CGRect f = self.frame;
             f.size.width = gIconW;
             f.size.height = gIconH;
-            gFixingFrame = YES;
-            [UIView performWithoutAnimation:^{ self.frame = f; }];
-            gFixingFrame = NO;
+            self.frame = f;
         }
     }
 
@@ -498,13 +483,21 @@ static void t18InstallLabelHook(void) {
 
 %end
 
+%hook SBIconLabelView
+
+- (void)layoutSubviews {
+    %orig;
+    CGFloat want = gHideLabels ? 0.0f : 1.0f;
+    if (self.alpha != want) self.alpha = want;
+}
+
+%end
+
 %hook SpringBoard
 
 - (void)applicationDidFinishLaunching:(id)app {
     %orig;
-    // ставим хук подписей и панель, когда SpringBoard полностью готов
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        t18InstallLabelHook();
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         [T18UI install];
     });
 }
@@ -513,13 +506,16 @@ static void t18InstallLabelHook(void) {
 
 // ---------- Реакция на изменения ----------
 
-static int gNotifyToken = 0;
-
-%ctor {
-    LoadPrefs();
-    notify_register_dispatch(kNotify.UTF8String, &gNotifyToken, dispatch_get_main_queue(), ^(int token) {
+static void NotifCB(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef userInfo) {
+    dispatch_async(dispatch_get_main_queue(), ^{
         LoadPrefs();
         gStamp++;
         [T18UI applyAll];
     });
+}
+
+%ctor {
+    LoadPrefs();
+    CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinCenter(), NULL, NotifCB,
+                                    (__bridge CFStringRef)kNotify, NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
 }
